@@ -1,0 +1,5 @@
+# Caddy obtains and renews the Let's Encrypt certificate for {$DOMAIN} automatically.
+{$DOMAIN} {
+	encode gzip
+	reverse_proxy rover:8080
+}

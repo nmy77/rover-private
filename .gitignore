@@ -1,0 +1,32 @@
+# build output / release binaries
+dist/
+rover/camstream/build/
+rover/agent/roveragent
+
+# vendor SDKs, toolchains, libopus (see docs/building.md)
+third_party/
+
+# secrets and local configuration
+rover/scripts/agent.env
+rover/scripts/ca.pem
+rover/scripts/*.pem
+server/.env
+.env
+
+# server runtime data (location history, snapshots)
+server/data/
+server/caddy/
+data/
+
+# diagnostics may contain device ids and network details
+discover.txt
+*.log
+
+# Python / editors / OS
+__pycache__/
+*.pyc
+.venv/
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

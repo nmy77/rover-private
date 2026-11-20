@@ -1,0 +1,30 @@
+# VPS / cloud VM with a public IP (Azure, Hetzner, AWS, ...)
+#
+#   1. Point the DNS A record of DOMAIN at the server's public IP.
+#   2. Open TCP 80 and 443 in the firewall / network security group.
+#   3. cp .env.example .env   (edit it)
+#   4. docker compose up -d --build
+services:
+  rover:
+    build: .
+    image: rover-server:latest
+    container_name: rover-server
+    env_file: .env
+    volumes:
+      - ./data:/data
+    restart: unless-stopped
+
+  caddy:
+    image: caddy:2
+    container_name: rover-caddy
+    env_file: .env
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./caddy/data:/data
+      - ./caddy/config:/config
+    depends_on:
+      - rover
+    restart: unless-stopped

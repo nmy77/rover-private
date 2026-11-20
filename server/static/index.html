@@ -1,0 +1,148 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,user-scalable=no">
+<title>Rover · private dashboard</title>
+<link rel="stylesheet" href="/static/vendor/leaflet.css">
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<header>
+  <div class="brand">ROVER<span>private</span></div>
+  <select id="roverSel" title="Rover"></select>
+  <div class="pill" id="pLink"><i></i><b>offline</b></div>
+  <div class="pill" id="pBat" title="Battery">🔋 <b>–</b></div>
+  <div class="pill" id="pLte" title="LTE signal">📶 <b>–</b></div>
+  <div class="pill" id="pGps" title="GPS">🛰 <b>–</b></div>
+  <div class="pill" id="pData" title="Data from the rover today / this month">⇅ <b>–</b></div>
+  <div class="pill eco" id="pEco" hidden title="Power-saving mode">🔋 <b>POWER SAVING</b></div>
+  <div class="grow"></div>
+  <a href="/logout" class="link">Log out</a>
+</header>
+
+<main>
+  <section class="videos">
+    <div class="cam" data-cam="front">
+      <div class="camhead">
+        <span class="camname">Front camera</span>
+        <select class="preset">
+          <option value="eco">Eco · 320×180 · 5 fps · 120 kb/s</option>
+          <option value="std" selected>Standard · 640×360 · 10 fps · 350 kb/s</option>
+          <option value="good">Quality · 1024×576 · 15 fps · 800 kb/s</option>
+          <option value="hd">HD · 1280×720 · 20 fps · 1500 kb/s</option>
+        </select>
+        <button class="snap" title="Single JPEG snapshot (least data)">📷</button>
+        <label class="switch"><input type="checkbox" class="toggle"><span></span></label>
+      </div>
+      <div class="screen"><canvas></canvas><div class="overlay">Camera off</div><div class="still" hidden><img alt="snapshot"><div class="stillbar"><span class="stilltime"></span><a class="stilldl" download>⬇ download</a><button class="stillclose">✕ live view</button></div></div></div>
+      <div class="camstat"><span class="rate">0 kb/s</span><span class="fps">0 fps</span><span class="tot">0 MB</span><span class="drops"></span></div>
+    </div>
+    <div class="cam" data-cam="rear">
+      <div class="camhead">
+        <span class="camname">Rear camera</span>
+        <select class="preset">
+          <option value="eco" selected>Eco · 320×180 · 5 fps · 120 kb/s</option>
+          <option value="std">Standard · 640×360 · 10 fps · 350 kb/s</option>
+          <option value="good">Quality · 1024×576 · 15 fps · 800 kb/s</option>
+        </select>
+        <button class="snap" title="Single JPEG snapshot (least data)">📷</button>
+        <label class="switch"><input type="checkbox" class="toggle"><span></span></label>
+      </div>
+      <div class="screen"><canvas></canvas><div class="overlay">Camera off</div><div class="still" hidden><img alt="snapshot"><div class="stillbar"><span class="stilltime"></span><a class="stilldl" download>⬇ download</a><button class="stillclose">✕ live view</button></div></div></div>
+      <div class="camstat"><span class="rate">0 kb/s</span><span class="fps">0 fps</span><span class="tot">0 MB</span><span class="drops"></span></div>
+    </div>
+  </section>
+
+  <section class="mapbox">
+    <div id="map"></div>
+    <div class="maptools">
+      <label><input type="checkbox" id="follow" checked> follow</label>
+      <button id="clearTrack" title="Hide the track in this window only (history stays stored)">⌫ hide track</button>
+    </div>
+  </section>
+
+  <section class="drive">
+    <div class="joy" id="joy"><div class="knob" id="knob"></div></div>
+    <div class="controls">
+      <button id="estop" class="estop">STOP <small>(space)</small></button>
+      <div class="row">
+        <label>Max. speed <b id="spdV">50 %</b></label>
+        <input type="range" id="spd" min="10" max="100" step="5" value="50">
+      </div>
+      <div class="row">
+        <label>🔋 Power saving</label>
+        <label class="switch"><input type="checkbox" id="eco"><span></span></label>
+      </div>
+      <p class="hint econote" id="ecoNote" hidden>Telemetry once per minute · 50 % speed · cameras 320×180 / 5 fps only · audio off · fewer LTE wake-ups</p>
+      <div class="row">
+        <label>Light</label>
+        <label class="switch"><input type="checkbox" id="lamp"><span></span></label>
+      </div>
+      <div class="row">
+        <label>Telemetry</label>
+        <select id="telHz">
+          <option value="eco" disabled>once per minute (power saving)</option>
+          <option value="0.2">every 5 s</option>
+          <option value="1" selected>1× per second</option>
+          <option value="2">2× per second</option>
+        </select>
+      </div>
+      <div class="audiobox">
+        <div class="row"><label>🔊 Rover speaker</label>
+          <input type="range" id="spkVol" min="10" max="100" step="5" value="80" title="Speaker volume">
+          <label class="switch"><input type="checkbox" id="spk"><span></span></label></div>
+        <div class="row"><label>🎧 Listen to rover</label>
+          <input type="range" id="micVol" min="10" max="100" step="5" value="80" title="Rover microphone gain">
+          <label class="switch"><input type="checkbox" id="mic"><span></span></label></div>
+        <div class="row talkrow">
+          <button id="talk" class="talk">🎙 Talk <small>(hold / T)</small></button>
+          <label class="latch"><input type="checkbox" id="talkLatch"> toggle</label>
+        </div>
+        <div class="audstat" id="audStat">↑ 0 kb/s · ↓ 0 kb/s</div>
+      </div>
+      <p class="hint"><a href="#" id="gallery">📁 Saved snapshots</a> · Controls: joystick or W A S D / arrow keys. The rover stops by itself if no command arrives for 0.5 s.</p>
+    </div>
+  </section>
+
+  <section class="tele">
+    <h3>Telemetry</h3>
+    <div class="grid" id="tele"></div>
+    <details class="navpanel" open>
+      <summary>🧭 Route (waypoints)</summary>
+      <div class="navbox">
+        <div class="navrow">
+          <button id="navPlan" title="Click on the map to add waypoints">✏ Plan route</button>
+          <button id="navClear" title="Delete all waypoints">🗑</button>
+          <span class="navcount" id="navCount">0 waypoints</span>
+        </div>
+        <div class="navrow">
+          <label>Speed <b id="navSpdV">40 %</b><input type="range" id="navSpd" min="10" max="100" step="5" value="40"></label>
+          <label>Arrival ±<select id="navRad"><option value="1.5">1.5 m</option><option value="2.5" selected>2.5 m</option><option value="4">4 m</option><option value="6">6 m</option></select></label>
+        </div>
+        <div class="navrow">
+          <button id="navStart" class="go">▶ Start</button>
+          <button id="navPause">⏸ Pause</button>
+          <button id="navAbort">■ Abort</button>
+        </div>
+        <div class="navstat" id="navStat">Route: inactive</div>
+      </div>
+    </details>
+    <details>
+      <summary>Service</summary>
+      <div class="svc">
+        <button data-sys="imucal-mag">Compass calibration (start)</button>
+        <button data-sys="imucal-mag-end">Compass calibration (end)</button>
+        <button id="trackDel">🗑 Delete movement history</button>
+        <button data-sys="restart-agent">Restart agent</button>
+        <button data-sys="reboot" class="danger">Reboot rover</button>
+      </div>
+    </details>
+  </section>
+</main>
+<div id="toast"></div>
+
+<script src="/static/vendor/leaflet.js"></script>
+<script src="/static/app.js"></script>
+</body>
+</html>

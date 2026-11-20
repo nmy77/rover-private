@@ -1,0 +1,37 @@
+# Synology NAS (Container Manager -> Project -> Create -> "use existing docker-compose.yml")
+#
+# DSM already uses ports 80/443, so Caddy listens on 8080/8443 and the router forwards:
+#     WAN 80  -> NAS 8080   (Let's Encrypt HTTP challenge + redirect to HTTPS)
+#     WAN 443 -> NAS 8443   (HTTPS: dashboard + rover connection)
+#
+# app.py and static/ are mounted from the project folder, so an update is:
+#     overwrite the files + restart the rover-server container (no rebuild needed).
+# Rename this file to docker-compose.yml when creating the project in Container Manager.
+services:
+  rover:
+    build: .
+    image: rover-server:latest
+    container_name: rover-server
+    env_file: .env
+    volumes:
+      - ./data:/data
+      - ./app.py:/app/app.py:ro
+      - ./static:/app/static:ro
+    ports:
+      - "8090:8080"        # plain HTTP for LAN testing only - do NOT forward this port on the router
+    restart: unless-stopped
+
+  caddy:
+    image: caddy:2
+    container_name: rover-caddy
+    env_file: .env
+    ports:
+      - "8080:80"
+      - "8443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./caddy/data:/data
+      - ./caddy/config:/config
+    depends_on:
+      - rover
+    restart: unless-stopped

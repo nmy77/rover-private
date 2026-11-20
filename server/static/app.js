@@ -1,0 +1,572 @@
+"use strict";
+// rover-private dashboard for the EarthRover Mini+ — video (WebCodecs H.264 / JPEG), audio (Opus),
+// map, driving, waypoints, telemetry.
+
+const $ = (s, el = document) => el.querySelector(s);
+const $$ = (s, el = document) => [...el.querySelectorAll(s)];
+const CAMS = ["front", "rear"];
+const PRESETS = {
+  eco: { w: 320, h: 180, fps: 5, kbps: 120 },
+  std: { w: 640, h: 360, fps: 10, kbps: 350 },
+  good: { w: 1024, h: 576, fps: 15, kbps: 800 },
+  hd: { w: 1280, h: 720, fps: 20, kbps: 1500 },
+};
+
+let ws = null, roverId = null, online = false, lastTel = null;
+const INSECURE = !window.isSecureContext;
+if (INSECURE) setTimeout(() => {
+  const d = document.createElement("div");
+  d.style.cssText = "position:fixed;left:0;right:0;top:0;z-index:2000;background:#e0a83b;color:#1a1200;padding:8px 14px;font-weight:600;text-align:center";
+  d.textContent = "This page is not served over HTTPS — the browser will not allow video decoding or the microphone. Open https://" + location.hostname.replace(/:\d+$/, "") + " instead.";
+  document.body.appendChild(d);
+}, 300);
+
+function toast(msg) {
+  const t = $("#toast"); t.textContent = msg; t.classList.add("show");
+  clearTimeout(toast._t); toast._t = setTimeout(() => t.classList.remove("show"), 2500);
+}
+function send(o) { if (ws && ws.readyState === 1) ws.send(JSON.stringify(o)); }
+const fmtB = (b) => b > 1e9 ? (b / 1e9).toFixed(2) + " GB" : b > 1e6 ? (b / 1e6).toFixed(1) + " MB" : (b / 1e3).toFixed(0) + " kB";
+
+// ------------------------------------------------------------------ map
+const map = L.map("map", { zoomControl: true, attributionControl: true }).setView([48.1486, 17.1077], 15);
+L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
+  maxZoom: 20, maxNativeZoom: 19, attribution: "© OpenStreetMap",
+}).addTo(map);
+const arrowSvg = (deg) => `<svg viewBox="0 0 26 26" style="transform:rotate(${deg}deg)"><circle cx="13" cy="13" r="11" fill="#3fb68b" stroke="#fff" stroke-width="2"/><path d="M13 3 L17.5 19 L13 16 L8.5 19 Z" fill="#fff"/></svg>`;
+const marker = L.marker([0, 0], { icon: L.divIcon({ className: "rovermark", html: arrowSvg(0), iconSize: [26, 26] }) });
+const track = L.polyline([], { color: "#3fb68b", weight: 3, opacity: .8 }).addTo(map);
+let haveFix = false;
+$("#clearTrack").onclick = () => track.setLatLngs([]);
+$("#trackDel").onclick = () => {
+  if (confirm("Permanently delete the stored movement history of this rover?")) send({ t: "clear_track" });
+};
+
+function updateMap(gps, heading) {
+  if (!gps || gps.fix <= 0 || gps.age < 0 || gps.age > 10) return;
+  const ll = [gps.lat, gps.lon];
+  if (!haveFix) { marker.addTo(map); map.setView(ll, 18); haveFix = true; }
+  marker.setLatLng(ll);
+  const deg = gps.kmh > 1.5 ? gps.course : heading;
+  marker.setIcon(L.divIcon({ className: "rovermark", html: arrowSvg(deg || 0), iconSize: [26, 26] }));
+  const pts = track.getLatLngs();
+  const last = pts[pts.length - 1];
+  if (!last || map.distance(last, ll) > 1.5) track.addLatLng(ll);
+  if ($("#follow").checked) map.panTo(ll, { animate: true });
+}
+
+// ------------------------------------------------------------------ video
+class CamView {
+  constructor(name, el) {
+    this.name = name; this.idx = CAMS.indexOf(name); this.el = el;
+    this.canvas = $("canvas", el); this.ctx = this.canvas.getContext("2d");
+    this.overlay = $(".overlay", el);
+    this.dec = null; this.waitKey = true; this.codec = null;
+    this.bytes = 0; this.frames = 0; this.total = 0; this.lastStat = performance.now();
+    this.toggle = $(".toggle", el); this.preset = $(".preset", el);
+    this.toggle.onchange = () => this.apply();
+    this.preset.onchange = () => { if (this.toggle.checked) this.apply(); };
+    this.snapBtn = $(".snap", el);
+    this.snapBtn.onclick = () => {
+      send({ t: "snap", cam: name, w: 1280, h: 720, q: 80 });
+      this.snapBtn.classList.add("snapping"); toast("Snapshot requested…");
+      clearTimeout(this._snapT); this._snapT = setTimeout(() => this.snapBtn.classList.remove("snapping"), 15000);
+    };
+    this.still = $(".still", el);
+    $(".stillclose", el).onclick = () => this.hideStill();
+    setInterval(() => this.stat(), 1000);
+  }
+  apply() {
+    const on = this.toggle.checked;
+    const p = PRESETS[this.preset.value];
+    send({ t: "cam", cam: this.name, on, ...p });
+    this.resetDecoder();
+    this.overlay.textContent = on ? "Waiting for video…" : "Camera off";
+    this.overlay.style.display = "";
+  }
+  resetDecoder() {
+    try { this.dec && this.dec.state !== "closed" && this.dec.close(); } catch (e) {}
+    this.dec = null; this.waitKey = true; this.codec = null;
+  }
+  spsSig(data) {
+    for (let i = 0; i + 4 < data.length && i < 200; i++) {
+      if (data[i] === 0 && data[i + 1] === 0 && data[i + 2] === 1 && (data[i + 3] & 0x1f) === 7) {
+        return Array.from(data.subarray(i + 3, Math.min(data.length, i + 27))).join(",");
+      }
+    }
+    return null;
+  }
+  codecFromSPS(data) {
+    // find the SPS (NAL 7) and build "avc1.PPCCLL"
+    for (let i = 0; i + 7 < data.length; i++) {
+      if (data[i] === 0 && data[i + 1] === 0 && data[i + 2] === 1 && (data[i + 3] & 0x1f) === 7) {
+        const h = (x) => x.toString(16).padStart(2, "0");
+        return "avc1." + h(data[i + 4]) + h(data[i + 5]) + h(data[i + 6]);
+      }
+    }
+    return null;
+  }
+  ensureDecoder(data) {
+    if (this.dec && this.dec.state === "configured") return true;
+    if (!("VideoDecoder" in window)) { this.overlay.textContent = INSECURE ? "Video requires HTTPS – open the dashboard via https://" : "This browser does not support WebCodecs (use Chrome/Edge)"; return false; }
+    const codec = this.codecFromSPS(data) || "avc1.42E01F";
+    this.dec = new VideoDecoder({
+      output: (frame) => {
+        if (this.canvas.width !== frame.displayWidth) { this.canvas.width = frame.displayWidth; this.canvas.height = frame.displayHeight; }
+        this.ctx.drawImage(frame, 0, 0); frame.close(); this.frames++;
+        this.overlay.style.display = "none";
+      },
+      error: (e) => {
+        console.warn(this.name, e); this.decErrs = (this.decErrs || 0) + 1;
+        toast(`${this.name}: decoder error (${e.message || e})`);
+        this.resetDecoder(); send({ t: "idr", cam: this.name });
+      },
+    });
+    try { this.dec.configure({ codec, optimizeForLatency: true }); }
+    catch (e) { toast(`${this.name}: unsupported codec ${codec}`); this.resetDecoder(); return false; }
+    console.log(this.name, "decoder", codec);
+    this.codec = codec;
+    return true;
+  }
+  onPacket(flags, pts, data) {
+    this.bytes += data.length + 8; this.total += data.length + 8;
+    if (flags & 2) { this.showStill(data); return; } // JPEG snapshot
+    const key = !!(flags & 1);
+    if (this.waitKey && !key) return;
+    if (key) { // resolution/encoder change (new SPS) -> fresh decoder, no leftovers of the old picture
+      const sps = this.spsSig(data);
+      if (sps && this.lastSps && sps !== this.lastSps && this.dec) {
+        this.resetDecoder(); this.ctx.clearRect(0, 0, this.canvas.width, this.canvas.height);
+      }
+      if (sps) this.lastSps = sps;
+    }
+    if (!this.ensureDecoder(data)) return;
+    this.waitKey = false;
+    try {
+      if (this.dec.decodeQueueSize > 10) { this.resetDecoder(); return; } // congested - skip to the next keyframe
+      this.dec.decode(new EncodedVideoChunk({ type: key ? "key" : "delta", timestamp: pts * 1000, data }));
+    } catch (e) { console.warn(e); this.resetDecoder(); }
+  }
+  showStill(data) {
+    const url = URL.createObjectURL(new Blob([data], { type: "image/jpeg" }));
+    if (this._stillUrl) URL.revokeObjectURL(this._stillUrl);
+    this._stillUrl = url;
+    const img = $("img", this.still);
+    img.src = url;
+    img.onload = () => { $(".stilltime", this.still).textContent = `📷 ${new Date().toLocaleTimeString()} · ${img.naturalWidth}×${img.naturalHeight} · ${fmtB(data.length)}`; };
+    const a = $(".stilldl", this.still);
+    a.href = url; a.download = `${this.name}_${new Date().toISOString().replace(/[:.]/g, "-")}.jpg`;
+    this.still.hidden = false;
+    this.snapBtn.classList.remove("snapping");
+    toast("Snapshot received and saved on the server");
+  }
+  hideStill() { this.still.hidden = true; }
+  stat() {
+    const dt = (performance.now() - this.lastStat) / 1000;
+    $(".rate", this.el).textContent = Math.round(this.bytes * 8 / 1000 / dt) + " kb/s";
+    $(".fps", this.el).textContent = Math.round(this.frames / dt) + " fps" + (this.canvas.width > 300 ? ` · ${this.canvas.width}×${this.canvas.height}` : "") + (this.codec ? ` · ${this.codec}` : "") + (this.decErrs ? ` · errors ${this.decErrs}` : "");
+    $(".tot", this.el).textContent = fmtB(this.total);
+    this.bytes = 0; this.frames = 0; this.lastStat = performance.now();
+  }
+  syncFromTel(st) {
+    if (!st) return;
+    if (!st.on && this.toggle.checked && !this._pending) { // the rover switched the camera off (auto-off / link loss)
+      this.toggle.checked = false; this.overlay.textContent = "Camera off"; this.overlay.style.display = "";
+    }
+    const d = $(".drops", this.el);
+    d.textContent = st.drops ? `dropped: ${st.drops}` : "";
+  }
+}
+const camViews = {};
+$$(".cam").forEach((el) => (camViews[el.dataset.cam] = new CamView(el.dataset.cam, el)));
+// briefly ignore "off" in telemetry after switching on (until the camera starts)
+$$(".toggle").forEach((t) => t.addEventListener("change", () => {
+  const v = camViews[t.closest(".cam").dataset.cam]; v._pending = true; setTimeout(() => (v._pending = false), 4000);
+}));
+
+// ------------------------------------------------------------------ driving
+const joy = $("#joy"), knob = $("#knob");
+let joyVec = { x: 0, y: 0 }, joyActive = false;
+const keys = new Set();
+function joyMove(e) {
+  const r = joy.getBoundingClientRect();
+  const cx = r.left + r.width / 2, cy = r.top + r.height / 2, R = r.width / 2 - 32;
+  let dx = e.clientX - cx, dy = e.clientY - cy;
+  const d = Math.hypot(dx, dy);
+  if (d > R) { dx *= R / d; dy *= R / d; }
+  knob.style.transform = `translate(${dx}px,${dy}px)`;
+  joyVec = { x: dx / R, y: dy / R };
+}
+joy.addEventListener("pointerdown", (e) => { joyActive = true; joy.classList.add("active"); joy.setPointerCapture(e.pointerId); joyMove(e); });
+joy.addEventListener("pointermove", (e) => joyActive && joyMove(e));
+const joyEnd = () => { joyActive = false; joy.classList.remove("active"); knob.style.transform = ""; joyVec = { x: 0, y: 0 }; send({ t: "stop" }); };
+joy.addEventListener("pointerup", joyEnd); joy.addEventListener("pointercancel", joyEnd);
+
+const KEYMAP = { KeyW: "f", ArrowUp: "f", KeyS: "b", ArrowDown: "b", KeyA: "l", ArrowLeft: "l", KeyD: "r", ArrowRight: "r" };
+addEventListener("keydown", (e) => {
+  const tg = e.target;
+  if (tg.tagName === "SELECT" || (tg.tagName === "INPUT" && !["checkbox", "button"].includes(tg.type))) return;
+  if (tg.tagName === "INPUT") tg.blur();
+  if (e.code === "Space") { e.preventDefault(); estop(); return; }
+  if (KEYMAP[e.code]) { keys.add(KEYMAP[e.code]); e.preventDefault(); }
+});
+addEventListener("keyup", (e) => {
+  if (KEYMAP[e.code]) { keys.delete(KEYMAP[e.code]); if (!keys.size) send({ t: "stop" }); }
+});
+addEventListener("blur", () => { keys.clear(); joyEnd(); });
+
+function estop() { keys.clear(); joyActive = false; send({ t: "estop" }); toast("STOP"); }
+$("#estop").onclick = estop;
+
+// 10 Hz commands while driving (the rover has a 500 ms watchdog)
+setInterval(() => {
+  let lin = 0, ang = 0;
+  if (joyActive) { lin = -joyVec.y; ang = -joyVec.x; }
+  else if (keys.size) {
+    lin = (keys.has("f") ? 1 : 0) - (keys.has("b") ? 1 : 0);
+    ang = (keys.has("l") ? 1 : 0) - (keys.has("r") ? 1 : 0);
+    if (lin && ang) ang *= 0.6;
+  }
+  if (joyActive || keys.size) send({ t: "drive", lin: +lin.toFixed(2), ang: +ang.toFixed(2) });
+}, 100);
+
+$("#spd").oninput = (e) => { $("#spdV").textContent = e.target.value + " %"; };
+$("#spd").onchange = (e) => send({ t: "maxspeed", v: e.target.value / 100 });
+$("#lamp").onchange = (e) => send({ t: "lamp", on: e.target.checked });
+$("#telHz").onchange = (e) => send({ t: "tel", hz: +e.target.value });
+$$("[data-sys]").forEach((b) => (b.onclick = () => {
+  const s = b.dataset.sys;
+  if (s === "imucal-mag") return send({ t: "imucal", type: 1, start: true });
+  if (s === "imucal-mag-end") return send({ t: "imucal", type: 1, start: false });
+  if (s === "reboot" && !confirm("Really reboot the rover?")) return;
+  send({ t: "sys", cmd: s });
+}));
+
+// ------------------------------------------------------------------ telemetry
+function kv(label, val) { return `<div class="kv"><span>${label}</span><b>${val}</b></div>`; }
+function renderTel(t) {
+  lastTel = t;
+  const m = t.mcu || {}, r = m.rep || {}, g = t.gps || {}, l = t.lte || {}, s = t.sys || {}, srv = t.srv || {};
+  $("#pBat b").textContent = r.bat != null ? `${r.bat} % · ${r.volt?.toFixed(1)} V` : "–";
+  $("#pLte b").textContent = l.mode ? `${l.mode} ${"▂▄▆█".slice(0, l.lvl || 0) || "·"} ${l.rsrp || ""} dBm` : "–";
+  $("#pGps b").textContent = g.fix > 0 ? `${g.sats} sat · ${["", "GPS", "DGPS", "", "RTK", "RTKf"][g.fix] || g.fix}` : `no fix (${g.sats || 0})`;
+  const today = Object.values(srv.today || {}).reduce((a, b) => a + b, 0);
+  $("#pData b").textContent = `${fmtB(today)} / ${fmtB(srv.month || 0)}`;
+  $("#tele").innerHTML = [
+    kv("MCU", m.online ? "online" : "<span style=color:var(--bad)>offline</span>"),
+    kv("Battery", r.bat != null ? `${r.bat} %` : "–"),
+    kv("Voltage / current", r.volt != null ? `${r.volt.toFixed(1)} V · ${r.cur?.toFixed(2)} A` : "–"),
+    kv("Cmd speed / turn", `${m.cmd_speed ?? 0} / ${m.cmd_ang ?? 0}`),
+    kv("RPM (4 wheels)", (r.rpm || []).join(" · ") || "–"),
+    kv("Heading (compass)", r.head != null ? `${r.head}°` : "–"),
+    kv("GPS", g.fix > 0 ? `${g.lat.toFixed(6)}, ${g.lon.toFixed(6)}` : "–"),
+    kv("GPS speed / HDOP", g.fix > 0 ? `${g.kmh.toFixed(1)} km/h · ${g.hdop}` : "–"),
+    kv("LTE operator", l.op || "–"),
+    kv("RSRP / RSRQ / SINR", l.mode ? `${l.rsrp} / ${l.rsrq} / ${l.sinr}` : "–"),
+    kv("wwan0 RX / TX", l.rx || l.tx ? `${fmtB(l.rx)} / ${fmtB(l.tx)}` : "–"),
+    kv("Link WS TX/RX", t.ws ? `${fmtB(t.ws.tx)} / ${fmtB(t.ws.rx)}` : "–"),
+    kv("CPU temp / load", `${s.temp ? s.temp.toFixed(0) + " °C" : "–"} · ${s.load ?? "–"}`),
+    kv("Agent uptime", t.up != null ? `${Math.floor(t.up / 60)} min` : "–"),
+    kv("Viewers", srv.viewers ?? "–"),
+  ].join("");
+  if (m.lamp !== undefined && document.activeElement !== $("#lamp")) $("#lamp").checked = m.lamp;
+  for (const c of CAMS) camViews[c].syncFromTel(t.cams && t.cams[c]);
+  Audio2.syncFromTel(t.audio);
+  Nav.syncFromTel(t.nav);
+  Eco.sync(!!t.eco);
+  updateMap(g, r.head);
+}
+
+function setOnline(on) {
+  online = on;
+  $("#pLink").classList.toggle("on", on);
+  $("#pLink b").textContent = on ? "online" : "offline";
+}
+
+// ------------------------------------------------------------------ WebSocket
+function connect() {
+  const proto = location.protocol === "https:" ? "wss" : "ws";
+  ws = new WebSocket(`${proto}://${location.host}/ws/ui${roverId ? "?rover=" + encodeURIComponent(roverId) : ""}`);
+  ws.binaryType = "arraybuffer";
+  ws.onopen = () => send({ t: "sub", cams: [...CAMS, "audio"] });
+  ws.onclose = (e) => {
+    setOnline(false);
+    if (e.code === 4401) { location.href = "/login"; return; }
+    setTimeout(connect, 2000);
+  };
+  ws.onmessage = (ev) => {
+    if (typeof ev.data !== "string") {
+      const b = new Uint8Array(ev.data);
+      if (b[0] === 2) { Audio2.onPacket(b.subarray(8)); return; } // audio from the rover microphone
+      const cam = CAMS[b[0]];
+      const pts = ((b[4] << 24) | (b[5] << 16) | (b[6] << 8) | b[7]) >>> 0;
+      if (cam) camViews[cam].onPacket(b[1], pts, b.subarray(8));
+      return;
+    }
+    const o = JSON.parse(ev.data);
+    switch (o.t) {
+      case "hello": {
+        roverId = o.rover;
+        const sel = $("#roverSel");
+        sel.innerHTML = (o.rovers.length ? o.rovers : [o.rover || "—"]).map((r) => `<option ${r === o.rover ? "selected" : ""}>${r}</option>`).join("");
+        setOnline(o.online);
+        track.setLatLngs((o.track || []).map((p) => [p[0], p[1]]));
+        if (o.track && o.track.length) map.fitBounds(track.getBounds(), { maxZoom: 18 });
+        if (o.tel) renderTel(o.tel);
+        break;
+      }
+      case "rover":
+        if (o.id === roverId) { setOnline(o.online); if (!o.online) toast("Rover disconnected"); }
+        else if (o.online && !roverId) { send({ t: "select", rover: o.id }); }
+        break;
+      case "tel": setOnline(true); renderTel(o); break;
+      case "err": toast(o.msg); break;
+      case "track_cleared": track.setLatLngs([]); toast("Movement history deleted"); break;
+    }
+  };
+}
+$("#gallery").onclick = async (e) => {
+  e.preventDefault();
+  const list = await (await fetch("/api/snaps")).json();
+  let box = $("#galleryBox");
+  if (!box) { box = document.createElement("div"); box.id = "galleryBox"; document.body.appendChild(box); }
+  box.innerHTML = `<div class="gh"><b>Saved snapshots (${list.length})</b><button id="gclose">✕ close</button></div>` +
+    `<div class="gg">${list.map((f) => `<figure><a href="/snaps/${f}" target="_blank"><img loading="lazy" src="/snaps/${f}"></a><figcaption>${f}</figcaption></figure>`).join("") || "No snapshots yet."}</div>`;
+  box.hidden = false;
+  $("#gclose").onclick = () => (box.hidden = true);
+};
+$("#roverSel").onchange = (e) => { roverId = e.target.value; send({ t: "select", rover: roverId }); send({ t: "sub", cams: [...CAMS, "audio"] }); };
+connect();
+
+
+// ------------------------------------------------------------------ audio (Opus 16 kHz mono via WebCodecs)
+const WORKLET = `
+class RoverPlayer extends AudioWorkletProcessor {
+  constructor() { super(); this.L = 32000; this.buf = new Float32Array(this.L); this.r = 0; this.w = 0; this.n = 0; this.primed = false;
+    this.port.onmessage = (e) => { const d = e.data;
+      if (this.n + d.length > 8000) { const drop = this.n + d.length - 4000; this.r = (this.r + drop) % this.L; this.n -= drop; }
+      for (let i = 0; i < d.length; i++) { this.buf[this.w] = d[i]; this.w = (this.w + 1) % this.L; }
+      this.n += d.length; }; }
+  process(_, outs) { const o = outs[0][0];
+    if (!this.primed && this.n < 1600) { o.fill(0); return true; }
+    this.primed = true;
+    for (let i = 0; i < o.length; i++) { if (this.n > 0) { o[i] = this.buf[this.r]; this.r = (this.r + 1) % this.L; this.n--; } else { o[i] = 0; this.primed = false; } }
+    return true; } }
+registerProcessor("rover-player", RoverPlayer);
+class RoverCap extends AudioWorkletProcessor {
+  constructor() { super(); this.acc = new Float32Array(320); this.k = 0; }
+  process(ins) { const i = ins[0] && ins[0][0];
+    if (i) for (let j = 0; j < i.length; j++) { this.acc[this.k++] = i[j]; if (this.k === 320) { this.port.postMessage(this.acc.slice(0)); this.k = 0; } }
+    return true; } }
+registerProcessor("rover-cap", RoverCap);
+`;
+
+const Audio2 = {
+  ctx: null, player: null, dec: null, enc: null, stream: null, cap: null, talking: false,
+  up: 0, down: 0, ts: 0, releaseT: null, pending: {},
+  async ensureCtx() {
+    if (!("AudioDecoder" in window) || !("AudioEncoder" in window)) { toast(INSECURE ? "Audio requires HTTPS – open the dashboard via https://" : "This browser does not support WebCodecs audio (use Chrome/Edge)"); throw new Error("no webcodecs"); }
+    if (!this.ctx) {
+      this.ctx = new AudioContext({ sampleRate: 16000, latencyHint: "interactive" });
+      await this.ctx.audioWorklet.addModule(URL.createObjectURL(new Blob([WORKLET], { type: "text/javascript" })));
+      this.player = new AudioWorkletNode(this.ctx, "rover-player");
+      this.player.connect(this.ctx.destination);
+    }
+    if (this.ctx.state === "suspended") await this.ctx.resume();
+  },
+  ensureDecoder() {
+    if (this.dec && this.dec.state === "configured") return;
+    this.dec = new AudioDecoder({
+      output: (ad) => {
+        const n = ad.numberOfFrames, f = new Float32Array(n);
+        ad.copyTo(f, { planeIndex: 0, format: "f32-planar" });
+        const sr = ad.sampleRate; ad.close();
+        let out = f;
+        if (sr !== 16000) { // resample (e.g. 48 kHz -> 16 kHz)
+          const m = Math.floor(n * 16000 / sr); out = new Float32Array(m);
+          for (let i = 0; i < m; i++) out[i] = f[Math.min(n - 1, Math.floor(i * sr / 16000))];
+        }
+        this.player && this.player.port.postMessage(out, [out.buffer]);
+      },
+      error: (e) => { console.warn("audio dec", e); this.dec = null; },
+    });
+    this.dec.configure({ codec: "opus", sampleRate: 16000, numberOfChannels: 1 });
+  },
+  onPacket(data) {
+    this.down += data.length + 8;
+    if (!this.ctx || !$("#mic").checked) return;
+    try { this.ensureDecoder(); this.dec.decode(new EncodedAudioChunk({ type: "key", timestamp: (this.ts += 20000), data })); }
+    catch (e) { console.warn(e); this.dec = null; }
+  },
+  async startTalk() {
+    if (this.talking) return;
+    try { await this.ensureCtx(); } catch (e) { return; }
+    if (!$("#spk").checked) { $("#spk").checked = true; this.setSpk(); } // talking switches the speaker on
+    clearTimeout(this.releaseT);
+    if (!this.stream) {
+      try {
+        this.stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 } });
+      } catch (e) { toast("Microphone not available: " + e.message + " (HTTPS and permission required)"); return; }
+      const src = this.ctx.createMediaStreamSource(this.stream);
+      this.cap = new AudioWorkletNode(this.ctx, "rover-cap");
+      const mute = this.ctx.createGain(); mute.gain.value = 0;
+      src.connect(this.cap); this.cap.connect(mute); mute.connect(this.ctx.destination);
+      this.cap.port.onmessage = (e) => this.onCapture(e.data);
+    }
+    if (!this.enc || this.enc.state !== "configured") {
+      this.enc = new AudioEncoder({
+        output: (chunk) => {
+          const b = new Uint8Array(8 + chunk.byteLength); b[0] = 0x10; chunk.copyTo(b.subarray(8));
+          if (ws && ws.readyState === 1) { ws.send(b); this.up += b.length; }
+        },
+        error: (e) => { console.warn("audio enc", e); this.enc = null; },
+      });
+      this.enc.configure({ codec: "opus", sampleRate: 16000, numberOfChannels: 1, bitrate: 24000 });
+    }
+    this.talking = true; $("#talk").classList.add("on");
+  },
+  onCapture(f32) {
+    if (!this.talking || !this.enc || this.enc.state !== "configured") return;
+    this.enc.encode(new AudioData({ format: "f32-planar", sampleRate: 16000, numberOfFrames: f32.length, numberOfChannels: 1, timestamp: performance.now() * 1000, data: f32 }));
+  },
+  stopTalk() {
+    if (!this.talking) return;
+    this.talking = false; $("#talk").classList.remove("on");
+    // release the browser microphone after 20 s of inactivity (turns off the recording indicator)
+    this.releaseT = setTimeout(() => { if (this.stream) { this.stream.getTracks().forEach((t) => t.stop()); this.stream = null; this.cap = null; } }, 20000);
+  },
+  setSpk() {
+    const on = $("#spk").checked;
+    this.pending.spk = Date.now();
+    send({ t: "spk", on, v: +$("#spkVol").value });
+  },
+  async setMic() {
+    const on = $("#mic").checked;
+    if (on) { try { await this.ensureCtx(); } catch (e) { $("#mic").checked = false; return; } }
+    this.pending.mic = Date.now();
+    send({ t: "mic", on, v: +$("#micVol").value });
+  },
+  syncFromTel(a) {
+    if (!a) return;
+    const now = Date.now();
+    if (!this.pending.spk || now - this.pending.spk > 4000) $("#spk").checked = !!a.spk;
+    if (!this.pending.mic || now - this.pending.mic > 4000) $("#mic").checked = !!a.mic;
+  },
+};
+$("#spk").onchange = () => Audio2.setSpk();
+$("#mic").onchange = () => Audio2.setMic();
+$("#spkVol").onchange = () => { if ($("#spk").checked) Audio2.setSpk(); };
+$("#micVol").onchange = () => { if ($("#mic").checked) send({ t: "mic", on: true, v: +$("#micVol").value }); };
+const talkBtn = $("#talk");
+talkBtn.addEventListener("pointerdown", (e) => {
+  e.preventDefault();
+  if ($("#talkLatch").checked) { Audio2.talking ? Audio2.stopTalk() : Audio2.startTalk(); }
+  else Audio2.startTalk();
+});
+const talkUp = () => { if (!$("#talkLatch").checked) Audio2.stopTalk(); };
+talkBtn.addEventListener("pointerup", talkUp); talkBtn.addEventListener("pointerleave", talkUp);
+addEventListener("keydown", (e) => {
+  if (e.code !== "KeyT" || e.repeat) return;
+  const tg = e.target; if (tg.tagName === "SELECT" || (tg.tagName === "INPUT" && !["checkbox", "button", "range"].includes(tg.type))) return;
+  Audio2.startTalk();
+});
+addEventListener("keyup", (e) => { if (e.code === "KeyT" && !$("#talkLatch").checked) Audio2.stopTalk(); });
+setInterval(() => {
+  $("#audStat").textContent = `↑ ${Math.round(Audio2.up * 8 / 1000)} kb/s · ↓ ${Math.round(Audio2.down * 8 / 1000)} kb/s`;
+  Audio2.up = 0; Audio2.down = 0;
+}, 1000);
+
+
+// ------------------------------------------------------------------ waypoint navigation
+const Nav = {
+  pts: [], markers: [], planning: false, state: "idle", idx: 0,
+  line: L.polyline([], { color: "#e0a83b", weight: 3, dashArray: "6 6" }).addTo(map),
+  load() { try { this.pts = JSON.parse(localStorage.getItem("rover_route") || "[]"); } catch (e) { this.pts = []; } this.redraw(); },
+  save() { try { localStorage.setItem("rover_route", JSON.stringify(this.pts)); } catch (e) {} },
+  redraw() {
+    this.markers.forEach((m) => m.remove()); this.markers = [];
+    this.pts.forEach((p, i) => {
+      const cls = this.state !== "idle" && i < this.idx ? "done" : (this.state === "running" || this.state === "paused") && i === this.idx ? "cur" : "";
+      const m = L.marker(p, { draggable: this.state === "idle" || this.state === "done", icon: L.divIcon({ className: "wpicon " + cls, html: String(i + 1), iconSize: [22, 22] }) }).addTo(map);
+      m.on("dragend", () => { const ll = m.getLatLng(); this.pts[i] = [ll.lat, ll.lng]; this.save(); this.redraw(); });
+      m.on("contextmenu", () => { if (this.state === "running") return; this.pts.splice(i, 1); this.save(); this.redraw(); });
+      m.bindTooltip(`Waypoint ${i + 1} — drag to move, right-click to delete`);
+      this.markers.push(m);
+    });
+    const start = haveFix ? [marker.getLatLng()] : [];
+    const rest = this.state === "running" || this.state === "paused" ? this.pts.slice(this.idx) : this.pts;
+    this.line.setLatLngs([...start, ...rest]);
+    $("#navCount").textContent = `${this.pts.length} ${this.pts.length === 1 ? "waypoint" : "waypoints"}`;
+  },
+  setPlanning(on) {
+    this.planning = on;
+    $("#navPlan").classList.toggle("active", on);
+    $("#map").classList.toggle("planning", on);
+    if (on) { $("#follow").checked = false; toast("Click on the map – every click adds a waypoint"); }
+    $("#navPlan").textContent = on ? "✔ Done" : "✏ Plan route";
+  },
+  start() {
+    if (!this.pts.length) return toast("Plan a route first (✏ Plan route)");
+    if (!online) return toast("The rover is offline");
+    this.setPlanning(false);
+    send({ t: "nav", cmd: "start", wps: this.pts, speed: +$("#navSpd").value / 100, radius: +$("#navRad").value });
+    toast(`Route sent: ${this.pts.length} waypoints`);
+  },
+  syncFromTel(n) {
+    if (!n) return;
+    const changed = n.state !== this.state || n.idx !== this.idx;
+    this.state = n.state; this.idx = n.idx;
+    const pause = $("#navPause");
+    pause.textContent = n.state === "paused" ? "▶ Resume" : "⏸ Pause";
+    const names = { idle: "inactive", running: "running", paused: "paused", done: "finished" };
+    let txt = `Route: ${names[n.state] || n.state}`;
+    if (n.state === "running" || n.state === "paused") {
+      txt += ` · waypoint ${n.idx + 1}/${n.n} · ${n.dist.toFixed(1)} m`;
+      if (n.hsrc) txt += ` · heading error ${n.herr > 0 ? "+" : ""}${n.herr}°`;
+    }
+    if (n.msg) txt += ` · ${n.msg}`;
+    $("#navStat").textContent = txt;
+    if (changed) this.redraw(); else if (haveFix) this.line.setLatLngs([marker.getLatLng(), ...(n.state === "running" || n.state === "paused" ? this.pts.slice(this.idx) : this.pts)]);
+  },
+};
+map.on("click", (e) => {
+  if (!Nav.planning) return;
+  Nav.pts.push([+e.latlng.lat.toFixed(7), +e.latlng.lng.toFixed(7)]); Nav.save(); Nav.redraw();
+});
+$("#navPlan").onclick = () => Nav.setPlanning(!Nav.planning);
+$("#navClear").onclick = () => { if (Nav.state === "running") return toast("Abort the running route first"); Nav.pts = []; Nav.save(); Nav.redraw(); };
+$("#navStart").onclick = () => Nav.start();
+$("#navPause").onclick = () => send({ t: "nav", cmd: Nav.state === "paused" ? "resume" : "pause" });
+$("#navAbort").onclick = () => send({ t: "nav", cmd: "abort" });
+$("#navSpd").oninput = (e) => { $("#navSpdV").textContent = e.target.value + " %"; };
+Nav.load();
+
+
+// ------------------------------------------------------------------ power saving
+const Eco = {
+  on: false, pendingT: 0,
+  sync(on) {
+    if (Date.now() - this.pendingT < 5000 && on !== $("#eco").checked) return; // wait for the rover to confirm
+    this.apply(on);
+  },
+  apply(on) {
+    this.on = on;
+    $("#eco").checked = on;
+    $("#pEco").hidden = !on;
+    $("#ecoNote").hidden = !on;
+    document.body.classList.toggle("eco", on);
+    if (on) {
+      $$(".preset").forEach((s) => (s.value = "eco"));
+      if (Audio2.talking) Audio2.stopTalk();
+      $("#telHz").value = "eco";
+    } else if ($("#telHz").value === "eco") $("#telHz").value = "1";
+  },
+};
+$("#eco").onchange = (e) => {
+  const on = e.target.checked;
+  if (on && !confirm("Enable power saving?\n\n• telemetry once per minute\n• half speed\n• cameras 320×180 / 5 fps only\n• audio unavailable")) { e.target.checked = false; return; }
+  Eco.pendingT = Date.now();
+  Eco.apply(on);
+  send({ t: "eco", on });
+  if (!on) send({ t: "tel", hz: +$("#telHz").value || 1 });
+};
