@@ -256,16 +256,64 @@ addEventListener("blur", () => { keys.clear(); joyEnd(); });
 function estop() { keys.clear(); joyActive = false; send({ t: "estop" }); toast("STOP"); }
 $("#estop").onclick = estop;
 
-// 10 Hz commands while driving (the rover has a 500 ms watchdog)
+// ------------------------------------------------------------------ gamepad (Stadia / standard HID over BT)
+// The controller is paired with the COMPUTER (not the rover); the browser reads it via the Gamepad API
+// and sends the same `drive` commands as the on-screen joystick. Left stick: X = axis 0, Y = axis 1
+// (forward = up).
+const Pad = {
+  idx: null, id: "", dead: 0.12,
+  axAng: 2, axLin: 1, invLin: true, invAng: true, // left stick Y (axis 1) = forward/back, right stick X (axis 2) = turning
+  btnStop: 1,  // B / lower-right face button = STOP (verify against the readout)
+  prevStop: false, wasActive: false,
+  dz(v) { v = v || 0; return Math.abs(v) < this.dead ? 0 : (v - Math.sign(v) * this.dead) / (1 - this.dead); },
+  get() { return this.idx != null ? (navigator.getGamepads()[this.idx] || null) : null; },
+  read() {
+    const gp = this.get();
+    if (!gp) return null;
+    const cl = (x) => Math.max(-1, Math.min(1, x));
+    return {
+      lin: cl(this.dz(gp.axes[this.axLin]) * (this.invLin ? -1 : 1)),
+      ang: cl(this.dz(gp.axes[this.axAng]) * (this.invAng ? -1 : 1)),
+      gp,
+    };
+  },
+};
+addEventListener("gamepadconnected", (e) => {
+  Pad.idx = e.gamepad.index; Pad.id = e.gamepad.id;
+  $("#pPad").hidden = false; $("#padInfo").hidden = false;
+  toast("Gamepad connected: " + e.gamepad.id.slice(0, 40));
+});
+addEventListener("gamepaddisconnected", (e) => {
+  if (e.gamepad.index !== Pad.idx) return;
+  Pad.idx = null; $("#pPad").hidden = true; $("#padInfo").hidden = true;
+  if (Pad.wasActive) { send({ t: "stop" }); Pad.wasActive = false; }
+  toast("Gamepad disconnected");
+});
+
+// 10 Hz commands while driving (the rover has a 500 ms watchdog). Priority: gamepad > joystick > keyboard.
 setInterval(() => {
-  let lin = 0, ang = 0;
-  if (joyActive) { lin = -joyVec.y; ang = -joyVec.x; }
-  else if (keys.size) {
+  let lin = 0, ang = 0, active = false, padSrc = false;
+  const p = Pad.read();
+  if (p) {
+    const b = p.gp.buttons[Pad.btnStop];
+    const stop = !!(b && b.pressed);
+    if (stop && !Pad.prevStop) estop();
+    Pad.prevStop = stop;
+    // live readout of axes/buttons - to verify and tune the Stadia mapping
+    const ax = p.gp.axes.map((a, i) => `a${i}:${a.toFixed(2)}`).join(" ");
+    const btns = p.gp.buttons.map((bb, i) => bb.pressed ? i : -1).filter((i) => i >= 0).join(",");
+    $("#padInfo").textContent = `🎮 ${Pad.id.slice(0, 26)} · ${ax}${btns ? " · btn " + btns : ""}`;
+    if (Math.abs(p.lin) > 0 || Math.abs(p.ang) > 0) { lin = p.lin; ang = p.ang; active = true; padSrc = true; }
+  }
+  if (!active && joyActive) { lin = -joyVec.y; ang = -joyVec.x; active = true; }
+  else if (!active && keys.size) {
     lin = (keys.has("f") ? 1 : 0) - (keys.has("b") ? 1 : 0);
     ang = (keys.has("l") ? 1 : 0) - (keys.has("r") ? 1 : 0);
     if (lin && ang) ang *= 0.6;
+    active = true;
   }
-  if (joyActive || keys.size) send({ t: "drive", lin: +lin.toFixed(2), ang: +ang.toFixed(2) });
+  if (active) { send({ t: "drive", lin: +lin.toFixed(2), ang: +ang.toFixed(2) }); Pad.wasActive = padSrc; }
+  else if (Pad.wasActive) { send({ t: "stop" }); Pad.wasActive = false; } // stick back to center -> stop
 }, 100);
 
 $("#spd").oninput = (e) => { $("#spdV").textContent = e.target.value + " %"; };

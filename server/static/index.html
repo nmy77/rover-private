@@ -18,6 +18,7 @@
   <div class="pill" id="pGps" title="GPS">🛰 <b>–</b></div>
   <div class="pill" id="pData" title="Data from the rover today / month">⇅ <b>–</b></div>
   <div class="pill eco" id="pEco" hidden title="Power-saving mode">🔋 <b>ECO</b></div>
+  <div class="pill" id="pPad" hidden title="Gamepad connected">🎮 <b>gamepad</b></div>
   <div class="grow"></div>
   <a href="/logout" class="link">Sign out</a>
 </header>
@@ -107,7 +108,8 @@
         </div>
         <div class="audstat" id="audStat">↑ 0 kb/s · ↓ 0 kb/s</div>
       </div>
-      <p class="hint"><a href="#" id="gallery">📁 Saved snapshots</a> · Controls: joystick, or W A S D / arrows. The rover stops by itself if no command arrives for 0.5 s.</p>
+      <p class="hint"><a href="#" id="gallery">📁 Saved snapshots</a> · Controls: joystick, gamepad (Stadia over BT), or W A S D / arrows. The rover stops by itself if no command arrives for 0.5 s.</p>
+      <p class="hint pad" id="padInfo" hidden></p>
     </div>
   </section>
 

@@ -14,6 +14,13 @@ All notable changes are documented here. The project follows [semantic versionin
 - Breakaway "kick": when a drive command is sent but the wheels report 0 RPM (static friction on a
   high-grip surface), the command is briefly boosted (bypassing the max-speed cap) so the rover breaks
   free, then returns to normal.
+- Gamepad driving in the dashboard (Gamepad API): a controller paired to the computer over Bluetooth
+  (e.g. a Google Stadia controller in BT mode) drives the rover with the left stick, with a STOP button
+  and a live axis/button readout for mapping. No rover-side change — it reuses the `drive` messages.
+
+### Fixed
+- Telemetry grid no longer jumps when a value wraps to two lines (e.g. RTK corrections): each value
+  reserves two lines of height, so the whole block stays put.
 
 ### Changed
 - Heading estimation reworked to be **compass-primary**: the calibrated compass plus a north offset
