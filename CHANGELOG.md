@@ -26,6 +26,9 @@ All notable changes are documented here. The project follows [semantic versionin
 - After a compass (re)calibration the learned north offset is reset, so the first drive re-aligns it
   from the GPS course (a short "aligning" straight segment) instead of using a stale offset that would
   send the rover the wrong way.
+- Pure-pursuit lookahead is decoupled from the arrival radius (floor 1.2 m, tunable with
+  `NAV_LOOKAHEAD`): a tight RTK arrival radius no longer shortens the lookahead and makes the rover weave
+  along the line. The radius now only decides when a waypoint counts as reached.
 
 ### Notes
 - Dual-SIM investigation: both physical SIM slots on the EarthRover Mini+ work and route to the

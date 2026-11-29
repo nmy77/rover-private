@@ -141,8 +141,10 @@ re-learn the offset from the GPS course, instead of using a stale offset that wo
 
 **Path following** is pure pursuit along the line from the previous waypoint (or the start position) to
 the next, aiming at a point `lookahead` metres ahead so lateral error is corrected rather than accumulated.
-A waypoint counts as reached inside the arrival radius, or when the rover passes it (crosses the
-perpendicular) close enough — no circling a point that GPS noise has moved.
+The lookahead is decoupled from the arrival radius (floor 1.2 m, overridable with `NAV_LOOKAHEAD`): the
+radius only decides when a waypoint is reached, so a tight RTK radius gives a precise stop without making
+the rover weave along the line. A waypoint counts as reached inside the arrival radius, or when the rover
+passes it (crosses the perpendicular) close enough — no circling a point that GPS noise has moved.
 
 **Motion control** turns towards the target while keeping a forward component, so the rover drives in an
 **arc** rather than pivoting in place: rolling friction is far lower than the breakaway torque needed to

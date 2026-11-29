@@ -65,6 +65,7 @@ type Nav struct {
 	LinkTimeout time.Duration // pause the mission after this long a link loss (0 = never)
 	CompassSign float64       // 1 = compass increases clockwise, -1 = counter-clockwise
 	TurnMax     float64       // max turn rate (0..1)
+	Look        float64       // pure-pursuit lookahead (m); 0 = automatic from the arrival radius
 	TurnSign    float64       // turn direction on the HW (1 or -1); learned from the GPS course
 	TurnManual  bool          // direction set manually (NAV_TURN_SIGN) -> do not learn
 	GyroAxis    int           // index of the yaw axis in the MCU report (default 2 = z)
@@ -632,11 +633,14 @@ func (n *Nav) step() {
 		return
 	}
 
-	// pure-pursuit target on the segment
-	look := clamp(1.5*radius, 0.8, 3)
-	if fix.Fix == 4 {
-		look = clamp(1.5*radius, 0.5, 2)
+	// pure-pursuit target on the segment. The lookahead is DECOUPLED from the arrival radius: the
+	// radius only decides when a waypoint is reached, not how tightly the line is tracked. Too short a
+	// lookahead (small radius + accurate RTK) caused weaving/hunting. A 1.2 m floor keeps a smooth arc.
+	look := n.Look
+	if look <= 0 {
+		look = math.Max(1.2, 1.5*radius) // grows for large radii, but never below 1.2 m
 	}
+	look = clamp(look, 0.8, 4)
 	tx, ty := 0.0, 0.0 // target relative to B
 	if L > 0.3 && along+look < L {
 		s := math.Max(along, 0) + look

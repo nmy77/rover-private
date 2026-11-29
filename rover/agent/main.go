@@ -140,6 +140,9 @@ func main() {
 	if v, err := strconv.ParseFloat(env("NAV_TURN", "0.6"), 64); err == nil {
 		nav.TurnMax = clamp(v, 0.2, 1)
 	}
+	if v, err := strconv.ParseFloat(env("NAV_LOOKAHEAD", "0"), 64); err == nil && v > 0 {
+		nav.Look = clamp(v, 0.8, 4) // 0 = automatic from the arrival radius
+	}
 	if v := env("NAV_TURN_SIGN", ""); v == "1" || v == "-1" {
 		if v == "-1" {
 			nav.TurnSign = -1
