@@ -51,11 +51,34 @@ autostart hook or run `start.sh` again.
 
 ## Navigation
 
-* **Rover circles around a waypoint** – the arrival radius is smaller than the GPS error; use 2.5 m or more.
-* **Rover heads in a wrong direction at the start** – calibrate the compass; the GPS heading correction
-  needs a few metres of straight driving. If it turns the opposite way consistently, set
-  `NAV_COMPASS_SIGN=-1`.
+* **Rover does not move at all on concrete/pavement** (command shown in telemetry, but RPM = 0) – an
+  in-place pivot cannot overcome static friction on a high-grip surface. The agent already drives in an
+  arc and applies a breakaway kick; if it still will not start, raise the max-speed cap (the kick's forward
+  component scales with it). The kick bypasses the cap but a very low cap still leaves little headroom.
+* **Compass calibration** – press *Compass calibration (start)*, turn the rover through **at least one full
+  360°** (slowly, ~10–15 s; a wide manual circle works and is easier on concrete than a pivot), then press
+  *(end)*. It needs ≥ 40 samples and ≥ 60 range on both horizontal axes, otherwise it fails with
+  "magnetometer range too small". Keep the rover roughly level. Do it where the rover operates (the antenna
+  magnet is part of the calibration).
+* **Rover heads in the wrong direction right after a compass calibration** – a new calibration changes the
+  compass reference. The agent resets the learned north offset automatically, so the next drive goes
+  straight for a moment ("aligning") to re-learn it from the GPS course; let it do that. If it turns the
+  opposite way consistently, set `NAV_COMPASS_SIGN=-1`.
+* **Rover circles around a waypoint** – the arrival radius is smaller than the GPS error; use 2.5 m or more
+  (0.3–0.5 m is only sensible with an RTK fix).
 * **Mission pauses by itself** – manual input, STOP, or a link loss longer than `NAV_LINK_TIMEOUT_S`.
+
+## RTK / positioning
+
+* **Telemetry says `LC29H(AA) · RTK no`** – this module cannot use corrections; RTK needs a BA/DA/EA module.
+* **RTK corrections: `error: caster answered 'SOURCETABLE 200 OK'`** – wrong mountpoint name.
+  `401`/`Unauthorized` – wrong user name/password (URL-encode special characters).
+* **Corrections received but no RTK float/fix** – the base is too far away or does not send the signals the
+  LC29H tracks (L1/L5 MSM messages), or the sky view is poor. Try a closer base or your own base station.
+* **Accuracy circle is large while standing still** – normal without RTK; the estimate comes from the
+  receiver (GST) or from HDOP and the fix type.
+* **Heading jumps at mission start** – the gyroscope sign is learned during the first turns; drive a few
+  turns manually once. Delete `/userdata/rover/nav-cal.json` to relearn (e.g. after a hardware change).
 
 ## LTE
 

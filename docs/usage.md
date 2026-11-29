@@ -50,10 +50,12 @@ Requires HTTPS and microphone permission in the browser.
 
 Panel *🧭 Route (waypoints)* next to the telemetry:
 
-1. **✏ Plan route**, then click on the map to add waypoints. Drag a waypoint to move it; right-click deletes
+1. **✏ Plan route**, then click on the map to add waypoints (the Mapy.com aerial layer helps to place them
+   exactly on a path). Drag a waypoint to move it; right-click deletes
    it. Click **✔ Done** when finished. 🗑 deletes all waypoints.
-2. Choose the **speed** and the **arrival radius** (2.5 m is a good default for normal GPS).
-3. **▶ Start**. The status line shows the current waypoint, the distance and the heading error.
+2. Choose the **speed** and the **arrival radius**: 1–1.5 m with normal GPS/SBAS, 0.3–0.5 m with an RTK fix.
+3. **▶ Start**. The status line shows the current waypoint, the distance, the heading error and the distance
+   from the planned line.
 4. **⏸ Pause** / **▶ Resume**, **■ Abort**.
 
 The mission pauses automatically when you drive manually or press STOP, and after `NAV_LINK_TIMEOUT_S`
@@ -61,10 +63,29 @@ The mission pauses automatically when you drive manually or press STOP, and afte
 
 Tips:
 
-* Calibrate the compass first (*Service → Compass calibration start*, turn the rover slowly through a few
-  full circles, then *end*). The agent additionally learns a heading offset from GPS while driving straight.
+* The rover follows the straight line between waypoints. A waypoint also counts as reached when the rover
+  drives past it; the final waypoint uses half the radius for a precise stop.
+* Heading comes mainly from the calibrated compass plus a north offset learned from the GPS course, so it
+  is reliable at any speed. The course itself is computed from RTK position deltas, which works even at low
+  speed where the GPS stops reporting a course.
+* **Calibrate the compass first** (*Service → Compass calibration start*, turn the rover through at least
+  one full 360° — slowly, or drive a wide circle — then *end*). After calibration the first drive goes
+  straight for a moment ("aligning") to learn the north offset from GPS; let it do that.
+* On concrete or pavement the rover may need a higher *Max speed* to start: it drives in an arc and applies
+  a short breakaway kick, but a very low speed cap leaves little headroom to overcome static friction.
 * Keep waypoints at least a few metres apart and stay on open ground with a clear sky view.
 * Always supervise the rover – there is no obstacle detection.
+
+## Positioning and RTK
+
+* The 🛰 pill shows the fix type (GPS, SBAS, RTK float, RTK fix), the estimated accuracy and the number of
+  satellites. The map draws an accuracy circle in the same colour.
+* The telemetry panel shows the GPS module variant (*LC29H(xx) · RTK yes/no*) and the state of the correction
+  stream.
+* **📡 RTK corrections** (visible when the server has `RTK_SOURCE`) switches the correction stream for this
+  rover on or off. It uses about 1–3 MB per hour. See [rtk.md](rtk.md).
+* With `MAPY_API_KEY` configured, the layer button (top right of the map) switches between OpenStreetMap and
+  the Mapy.com aerial, basic and outdoor maps; the choice is remembered in the browser.
 
 ## Power saving
 

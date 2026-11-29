@@ -1,6 +1,5 @@
 "use strict";
-// rover-private dashboard for the EarthRover Mini+ — video (WebCodecs H.264 / JPEG), audio (Opus),
-// map, driving, waypoints, telemetry.
+// Private dashboard for the EarthRover Mini+ — video (WebCodecs H.264 / JPEG), map, driving, telemetry.
 
 const $ = (s, el = document) => el.querySelector(s);
 const $$ = (s, el = document) => [...el.querySelectorAll(s)];
@@ -17,7 +16,7 @@ const INSECURE = !window.isSecureContext;
 if (INSECURE) setTimeout(() => {
   const d = document.createElement("div");
   d.style.cssText = "position:fixed;left:0;right:0;top:0;z-index:2000;background:#e0a83b;color:#1a1200;padding:8px 14px;font-weight:600;text-align:center";
-  d.textContent = "This page is not served over HTTPS — the browser will not allow video decoding or the microphone. Open https://" + location.hostname.replace(/:\d+$/, "") + " instead.";
+  d.textContent = "The page is not served over HTTPS — the browser will not allow video and microphone. Open https://" + location.hostname.replace(/:\d+$/, "") + " (or via https with a domain).";
   document.body.appendChild(d);
 }, 300);
 
@@ -29,29 +28,68 @@ function send(o) { if (ws && ws.readyState === 1) ws.send(JSON.stringify(o)); }
 const fmtB = (b) => b > 1e9 ? (b / 1e9).toFixed(2) + " GB" : b > 1e6 ? (b / 1e6).toFixed(1) + " MB" : (b / 1e3).toFixed(0) + " kB";
 
 // ------------------------------------------------------------------ map
-const map = L.map("map", { zoomControl: true, attributionControl: true }).setView([48.1486, 17.1077], 15);
-L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
-  maxZoom: 20, maxNativeZoom: 19, attribution: "© OpenStreetMap",
-}).addTo(map);
+const map = L.map("map", { zoomControl: true, attributionControl: true, maxZoom: 22 }).setView([48.1486, 17.1077], 15);
+const store = {
+  get(k) { try { return localStorage.getItem(k); } catch { return null; } },
+  set(k, v) { try { localStorage.setItem(k, v); } catch { /* storage unavailable */ } },
+};
+const baseLayers = {
+  "OpenStreetMap": L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
+    maxZoom: 22, maxNativeZoom: 19, attribution: "© OpenStreetMap contributors",
+  }),
+};
+let CONFIG = { mapy_key: "", rtk: false };
+function setupMaps(cfg) {
+  if (cfg.mapy_key) {
+    const attribution = '<a href="https://api.mapy.com/copyright" target="_blank" rel="noopener">&copy; Seznam.cz a.s. and others</a>';
+    const mk = (set) => L.tileLayer(`https://api.mapy.com/v1/maptiles/${set}/256/{z}/{x}/{y}?apikey=${encodeURIComponent(cfg.mapy_key)}`,
+      { maxZoom: 22, maxNativeZoom: 19, attribution });
+    baseLayers["Mapy.com – aerial"] = L.layerGroup([mk("aerial"), mk("names-overlay")]);
+    baseLayers["Mapy.com – basic"] = mk("basic");
+    baseLayers["Mapy.com – outdoor"] = mk("outdoor");
+    const Logo = L.Control.extend({
+      options: { position: "bottomleft" },
+      onAdd() {
+        const d = L.DomUtil.create("div", "mapylogo");
+        d.innerHTML = '<a href="https://mapy.com/" target="_blank" rel="noopener"><img src="https://api.mapy.com/img/api/logo.svg" alt="Mapy.com"></a>';
+        return d;
+      },
+    });
+    new Logo().addTo(map);
+  }
+  const saved = store.get("rover.baselayer");
+  const def = cfg.mapy_key ? "Mapy.com – aerial" : "OpenStreetMap";
+  (baseLayers[saved] || baseLayers[def]).addTo(map);
+  L.control.layers(baseLayers, null, { position: "topright" }).addTo(map);
+  map.on("baselayerchange", (e) => store.set("rover.baselayer", e.name));
+}
+fetch("/api/config").then((r) => r.json()).then((cfg) => { CONFIG = cfg; setupMaps(cfg); Rtk.setup(cfg); })
+  .catch(() => setupMaps(CONFIG));
+const FIX_NAMES = { 1: "GPS", 2: "SBAS", 4: "RTK fix", 5: "RTK float" };
+const FIX_COLORS = { 1: "#e05a4f", 2: "#4a9fe0", 4: "#3fb68b", 5: "#e0a83b" };
+const accCircle = L.circle([0, 0], { radius: 1, weight: 1, fillOpacity: 0.15, interactive: false });
 const arrowSvg = (deg) => `<svg viewBox="0 0 26 26" style="transform:rotate(${deg}deg)"><circle cx="13" cy="13" r="11" fill="#3fb68b" stroke="#fff" stroke-width="2"/><path d="M13 3 L17.5 19 L13 16 L8.5 19 Z" fill="#fff"/></svg>`;
 const marker = L.marker([0, 0], { icon: L.divIcon({ className: "rovermark", html: arrowSvg(0), iconSize: [26, 26] }) });
 const track = L.polyline([], { color: "#3fb68b", weight: 3, opacity: .8 }).addTo(map);
 let haveFix = false;
 $("#clearTrack").onclick = () => track.setLatLngs([]);
 $("#trackDel").onclick = () => {
-  if (confirm("Permanently delete the stored movement history of this rover?")) send({ t: "clear_track" });
+  if (confirm("Permanently delete this rover's entire stored motion history?")) send({ t: "clear_track" });
 };
 
 function updateMap(gps, heading) {
   if (!gps || gps.fix <= 0 || gps.age < 0 || gps.age > 10) return;
   const ll = [gps.lat, gps.lon];
-  if (!haveFix) { marker.addTo(map); map.setView(ll, 18); haveFix = true; }
+  if (!haveFix) { accCircle.addTo(map); marker.addTo(map); map.setView(ll, 19); haveFix = true; }
   marker.setLatLng(ll);
-  const deg = gps.kmh > 1.5 ? gps.course : heading;
+  const col = FIX_COLORS[gps.fix] || "#8b959c";
+  accCircle.setLatLng(ll).setRadius(Math.max(gps.acc || 0, 0.05)).setStyle({ color: col, fillColor: col });
+  const deg = heading != null ? heading : gps.course;
   marker.setIcon(L.divIcon({ className: "rovermark", html: arrowSvg(deg || 0), iconSize: [26, 26] }));
   const pts = track.getLatLngs();
   const last = pts[pts.length - 1];
-  if (!last || map.distance(last, ll) > 1.5) track.addLatLng(ll);
+  const step = gps.acc > 0 && gps.acc < 0.3 ? 0.25 : 1.5;
+  if (!last || map.distance(last, ll) > step) track.addLatLng(ll);
   if ($("#follow").checked) map.panTo(ll, { animate: true });
 }
 
@@ -108,7 +146,7 @@ class CamView {
   }
   ensureDecoder(data) {
     if (this.dec && this.dec.state === "configured") return true;
-    if (!("VideoDecoder" in window)) { this.overlay.textContent = INSECURE ? "Video requires HTTPS – open the dashboard via https://" : "This browser does not support WebCodecs (use Chrome/Edge)"; return false; }
+    if (!("VideoDecoder" in window)) { this.overlay.textContent = INSECURE ? "Video requires HTTPS – open the dashboard via https://" : "Browser does not support WebCodecs (use Chrome/Edge)"; return false; }
     const codec = this.codecFromSPS(data) || "avc1.42E01F";
     this.dec = new VideoDecoder({
       output: (frame) => {
@@ -133,7 +171,7 @@ class CamView {
     if (flags & 2) { this.showStill(data); return; } // JPEG snapshot
     const key = !!(flags & 1);
     if (this.waitKey && !key) return;
-    if (key) { // resolution/encoder change (new SPS) -> fresh decoder, no leftovers of the old picture
+    if (key) { // resolution/encoder change (new SPS) -> clean decoder, no leftovers of the old image
       const sps = this.spsSig(data);
       if (sps && this.lastSps && sps !== this.lastSps && this.dec) {
         this.resetDecoder(); this.ctx.clearRect(0, 0, this.canvas.width, this.canvas.height);
@@ -143,7 +181,7 @@ class CamView {
     if (!this.ensureDecoder(data)) return;
     this.waitKey = false;
     try {
-      if (this.dec.decodeQueueSize > 10) { this.resetDecoder(); return; } // congested - skip to the next keyframe
+      if (this.dec.decodeQueueSize > 10) { this.resetDecoder(); return; } // saturated - skip to the next keyframe
       this.dec.decode(new EncodedVideoChunk({ type: key ? "key" : "delta", timestamp: pts * 1000, data }));
     } catch (e) { console.warn(e); this.resetDecoder(); }
   }
@@ -153,7 +191,7 @@ class CamView {
     this._stillUrl = url;
     const img = $("img", this.still);
     img.src = url;
-    img.onload = () => { $(".stilltime", this.still).textContent = `📷 ${new Date().toLocaleTimeString()} · ${img.naturalWidth}×${img.naturalHeight} · ${fmtB(data.length)}`; };
+    img.onload = () => { $(".stilltime", this.still).textContent = `📷 ${new Date().toLocaleTimeString("en")} · ${img.naturalWidth}×${img.naturalHeight} · ${fmtB(data.length)}`; };
     const a = $(".stilldl", this.still);
     a.href = url; a.download = `${this.name}_${new Date().toISOString().replace(/[:.]/g, "-")}.jpg`;
     this.still.hidden = false;
@@ -170,7 +208,7 @@ class CamView {
   }
   syncFromTel(st) {
     if (!st) return;
-    if (!st.on && this.toggle.checked && !this._pending) { // the rover switched the camera off (auto-off / link loss)
+    if (!st.on && this.toggle.checked && !this._pending) { // the rover turned the camera off (auto-off / drop-out)
       this.toggle.checked = false; this.overlay.textContent = "Camera off"; this.overlay.style.display = "";
     }
     const d = $(".drops", this.el);
@@ -179,7 +217,7 @@ class CamView {
 }
 const camViews = {};
 $$(".cam").forEach((el) => (camViews[el.dataset.cam] = new CamView(el.dataset.cam, el)));
-// briefly ignore "off" in telemetry after switching on (until the camera starts)
+// after turning on, briefly ignore "off" from telemetry (while the camera is starting)
 $$(".toggle").forEach((t) => t.addEventListener("change", () => {
   const v = camViews[t.closest(".cam").dataset.cam]; v._pending = true; setTimeout(() => (v._pending = false), 4000);
 }));
@@ -243,28 +281,46 @@ $$("[data-sys]").forEach((b) => (b.onclick = () => {
 }));
 
 // ------------------------------------------------------------------ telemetry
+const fmtAcc = (a) => a == null || a <= 0 ? "?" : a < 0.1 ? `${Math.round(a * 100)} cm` : a < 10 ? `${a.toFixed(1)} m` : `${Math.round(a)} m`;
+function rtkText(g, rk) {
+  if (!rk || !rk.avail) return "not configured";
+  if (!rk.on) return "off";
+  const st = { idle: "idle", connecting: "connecting", connected: "connected", receiving: "receiving" }[rk.state] || rk.state;
+  const age = g.rtcm_age >= 0 ? ` · ${g.rtcm_age} s ago` : "";
+  return `${st} · ${fmtB(rk.bytes || 0)}${age}`;
+}
 function kv(label, val) { return `<div class="kv"><span>${label}</span><b>${val}</b></div>`; }
 function renderTel(t) {
   lastTel = t;
   const m = t.mcu || {}, r = m.rep || {}, g = t.gps || {}, l = t.lte || {}, s = t.sys || {}, srv = t.srv || {};
   $("#pBat b").textContent = r.bat != null ? `${r.bat} % · ${r.volt?.toFixed(1)} V` : "–";
+  $("#pChg").hidden = !r.charging;
+  $("#pBat").classList.toggle("charging", !!r.charging);
   $("#pLte b").textContent = l.mode ? `${l.mode} ${"▂▄▆█".slice(0, l.lvl || 0) || "·"} ${l.rsrp || ""} dBm` : "–";
-  $("#pGps b").textContent = g.fix > 0 ? `${g.sats} sat · ${["", "GPS", "DGPS", "", "RTK", "RTKf"][g.fix] || g.fix}` : `no fix (${g.sats || 0})`;
+  $("#pGps b").textContent = g.fix > 0 ? `${FIX_NAMES[g.fix] || "fix " + g.fix} ±${fmtAcc(g.acc)} · ${g.sats} sat` : `no fix (${g.sats || 0})`;
+  $("#pGps").style.color = g.fix > 0 ? (FIX_COLORS[g.fix] || "") : "";
+  const nv = t.nav || {};
   const today = Object.values(srv.today || {}).reduce((a, b) => a + b, 0);
   $("#pData b").textContent = `${fmtB(today)} / ${fmtB(srv.month || 0)}`;
   $("#tele").innerHTML = [
     kv("MCU", m.online ? "online" : "<span style=color:var(--bad)>offline</span>"),
     kv("Battery", r.bat != null ? `${r.bat} %` : "–"),
     kv("Voltage / current", r.volt != null ? `${r.volt.toFixed(1)} V · ${r.cur?.toFixed(2)} A` : "–"),
-    kv("Cmd speed / turn", `${m.cmd_speed ?? 0} / ${m.cmd_ang ?? 0}`),
+    kv("Command speed/turn", `${m.cmd_speed ?? 0} / ${m.cmd_ang ?? 0}`),
     kv("RPM (4 wheels)", (r.rpm || []).join(" · ") || "–"),
-    kv("Heading (compass)", r.head != null ? `${r.head}°` : "–"),
-    kv("GPS", g.fix > 0 ? `${g.lat.toFixed(6)}, ${g.lon.toFixed(6)}` : "–"),
+    kv("Heading (compass)", nv.comp_head >= 0 ? `${nv.comp_head}° (calibrated)` : (r.head != null ? `${r.head}° (uncalibrated)` : "–")),
+    kv("Heading (fused)", nv.hsrc ? `${nv.head}° · ${nv.hsrc}` : "–"),
+    kv("Compass calibration", nv.comp_cal === "cal" ? `in progress… ${nv.comp_n} samples` : (nv.comp_cal === "ok" ? "done" : "none")),
+    kv("Gyroscope", { none: "no data", learning: "learning…", ok: "in use" }[nv.gyro] || "–"),
+    kv("GPS", g.fix > 0 ? `${g.lat.toFixed(7)}, ${g.lon.toFixed(7)}` : "–"),
+    kv("GPS fix / accuracy", g.fix > 0 ? `${FIX_NAMES[g.fix] || g.fix} · ±${fmtAcc(g.acc)}${g.acc_src === "est" ? " (estimate)" : ""}` : "–"),
+    kv("GPS module", g.variant ? `LC29H(${g.variant}) · RTK ${g.rtk_capable ? "yes" : "no"}` : (g.ver || "–")),
+    kv("RTK corrections", rtkText(g, srv.rtk)),
     kv("GPS speed / HDOP", g.fix > 0 ? `${g.kmh.toFixed(1)} km/h · ${g.hdop}` : "–"),
     kv("LTE operator", l.op || "–"),
     kv("RSRP / RSRQ / SINR", l.mode ? `${l.rsrp} / ${l.rsrq} / ${l.sinr}` : "–"),
     kv("wwan0 RX / TX", l.rx || l.tx ? `${fmtB(l.rx)} / ${fmtB(l.tx)}` : "–"),
-    kv("Link WS TX/RX", t.ws ? `${fmtB(t.ws.tx)} / ${fmtB(t.ws.rx)}` : "–"),
+    kv("WS link TX/RX", t.ws ? `${fmtB(t.ws.tx)} / ${fmtB(t.ws.rx)}` : "–"),
     kv("CPU temp / load", `${s.temp ? s.temp.toFixed(0) + " °C" : "–"} · ${s.load ?? "–"}`),
     kv("Agent uptime", t.up != null ? `${Math.floor(t.up / 60)} min` : "–"),
     kv("Viewers", srv.viewers ?? "–"),
@@ -274,7 +330,9 @@ function renderTel(t) {
   Audio2.syncFromTel(t.audio);
   Nav.syncFromTel(t.nav);
   Eco.sync(!!t.eco);
-  updateMap(g, r.head);
+  // while the rover is clearly moving, the arrow = actual GPS course; when standing still, fused/compass
+  updateMap(g, g.fix > 0 && g.kmh > 1.5 ? g.course : (nv.hsrc ? nv.head : r.head));
+  Rtk.sync(srv.rtk, g);
 }
 
 function setOnline(on) {
@@ -321,7 +379,7 @@ function connect() {
         break;
       case "tel": setOnline(true); renderTel(o); break;
       case "err": toast(o.msg); break;
-      case "track_cleared": track.setLatLngs([]); toast("Movement history deleted"); break;
+      case "track_cleared": track.setLatLngs([]); toast("Motion history cleared"); break;
     }
   };
 }
@@ -365,7 +423,7 @@ const Audio2 = {
   ctx: null, player: null, dec: null, enc: null, stream: null, cap: null, talking: false,
   up: 0, down: 0, ts: 0, releaseT: null, pending: {},
   async ensureCtx() {
-    if (!("AudioDecoder" in window) || !("AudioEncoder" in window)) { toast(INSECURE ? "Audio requires HTTPS – open the dashboard via https://" : "This browser does not support WebCodecs audio (use Chrome/Edge)"); throw new Error("no webcodecs"); }
+    if (!("AudioDecoder" in window) || !("AudioEncoder" in window)) { toast(INSECURE ? "Audio requires HTTPS – open the dashboard via https://" : "Browser does not support WebCodecs audio (use Chrome/Edge)"); throw new Error("no webcodecs"); }
     if (!this.ctx) {
       this.ctx = new AudioContext({ sampleRate: 16000, latencyHint: "interactive" });
       await this.ctx.audioWorklet.addModule(URL.createObjectURL(new Blob([WORKLET], { type: "text/javascript" })));
@@ -382,7 +440,7 @@ const Audio2 = {
         ad.copyTo(f, { planeIndex: 0, format: "f32-planar" });
         const sr = ad.sampleRate; ad.close();
         let out = f;
-        if (sr !== 16000) { // resample (e.g. 48 kHz -> 16 kHz)
+        if (sr !== 16000) { // resampling (e.g. 48 kHz -> 16 kHz)
           const m = Math.floor(n * 16000 / sr); out = new Float32Array(m);
           for (let i = 0; i < m; i++) out[i] = f[Math.min(n - 1, Math.floor(i * sr / 16000))];
         }
@@ -401,12 +459,12 @@ const Audio2 = {
   async startTalk() {
     if (this.talking) return;
     try { await this.ensureCtx(); } catch (e) { return; }
-    if (!$("#spk").checked) { $("#spk").checked = true; this.setSpk(); } // talking switches the speaker on
+    if (!$("#spk").checked) { $("#spk").checked = true; this.setSpk(); } // talking turns the speaker on
     clearTimeout(this.releaseT);
     if (!this.stream) {
       try {
         this.stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 } });
-      } catch (e) { toast("Microphone not available: " + e.message + " (HTTPS and permission required)"); return; }
+      } catch (e) { toast("Microphone not available: " + e.message + " (needs HTTPS and permission)"); return; }
       const src = this.ctx.createMediaStreamSource(this.stream);
       this.cap = new AudioWorkletNode(this.ctx, "rover-cap");
       const mute = this.ctx.createGain(); mute.gain.value = 0;
@@ -490,27 +548,27 @@ const Nav = {
       const m = L.marker(p, { draggable: this.state === "idle" || this.state === "done", icon: L.divIcon({ className: "wpicon " + cls, html: String(i + 1), iconSize: [22, 22] }) }).addTo(map);
       m.on("dragend", () => { const ll = m.getLatLng(); this.pts[i] = [ll.lat, ll.lng]; this.save(); this.redraw(); });
       m.on("contextmenu", () => { if (this.state === "running") return; this.pts.splice(i, 1); this.save(); this.redraw(); });
-      m.bindTooltip(`Waypoint ${i + 1} — drag to move, right-click to delete`);
+      m.bindTooltip(`Point ${i + 1} — drag to move, right click = delete`);
       this.markers.push(m);
     });
     const start = haveFix ? [marker.getLatLng()] : [];
     const rest = this.state === "running" || this.state === "paused" ? this.pts.slice(this.idx) : this.pts;
     this.line.setLatLngs([...start, ...rest]);
-    $("#navCount").textContent = `${this.pts.length} ${this.pts.length === 1 ? "waypoint" : "waypoints"}`;
+    $("#navCount").textContent = `${this.pts.length} ${this.pts.length === 1 ? "point" : "points"}`;
   },
   setPlanning(on) {
     this.planning = on;
     $("#navPlan").classList.toggle("active", on);
     $("#map").classList.toggle("planning", on);
-    if (on) { $("#follow").checked = false; toast("Click on the map – every click adds a waypoint"); }
+    if (on) { $("#follow").checked = false; toast("Click on the map – each click adds a route point"); }
     $("#navPlan").textContent = on ? "✔ Done" : "✏ Plan route";
   },
   start() {
     if (!this.pts.length) return toast("Plan a route first (✏ Plan route)");
-    if (!online) return toast("The rover is offline");
+    if (!online) return toast("Rover is offline");
     this.setPlanning(false);
     send({ t: "nav", cmd: "start", wps: this.pts, speed: +$("#navSpd").value / 100, radius: +$("#navRad").value });
-    toast(`Route sent: ${this.pts.length} waypoints`);
+    toast(`Route sent: ${this.pts.length} points`);
   },
   syncFromTel(n) {
     if (!n) return;
@@ -518,11 +576,12 @@ const Nav = {
     this.state = n.state; this.idx = n.idx;
     const pause = $("#navPause");
     pause.textContent = n.state === "paused" ? "▶ Resume" : "⏸ Pause";
-    const names = { idle: "inactive", running: "running", paused: "paused", done: "finished" };
+    const names = { idle: "inactive", running: "running", paused: "paused", done: "done" };
     let txt = `Route: ${names[n.state] || n.state}`;
     if (n.state === "running" || n.state === "paused") {
-      txt += ` · waypoint ${n.idx + 1}/${n.n} · ${n.dist.toFixed(1)} m`;
-      if (n.hsrc) txt += ` · heading error ${n.herr > 0 ? "+" : ""}${n.herr}°`;
+      txt += ` · point ${n.idx + 1}/${n.n} · ${n.dist.toFixed(1)} m`;
+      if (n.hsrc) txt += ` · error ${n.herr > 0 ? "+" : ""}${n.herr}°`;
+      if (n.xte) txt += ` · off-line ${n.xte > 0 ? "+" : ""}${n.xte} m`;
     }
     if (n.msg) txt += ` · ${n.msg}`;
     $("#navStat").textContent = txt;
@@ -534,7 +593,7 @@ map.on("click", (e) => {
   Nav.pts.push([+e.latlng.lat.toFixed(7), +e.latlng.lng.toFixed(7)]); Nav.save(); Nav.redraw();
 });
 $("#navPlan").onclick = () => Nav.setPlanning(!Nav.planning);
-$("#navClear").onclick = () => { if (Nav.state === "running") return toast("Abort the running route first"); Nav.pts = []; Nav.save(); Nav.redraw(); };
+$("#navClear").onclick = () => { if (Nav.state === "running") return toast("Cancel the running route first"); Nav.pts = []; Nav.save(); Nav.redraw(); };
 $("#navStart").onclick = () => Nav.start();
 $("#navPause").onclick = () => send({ t: "nav", cmd: Nav.state === "paused" ? "resume" : "pause" });
 $("#navAbort").onclick = () => send({ t: "nav", cmd: "abort" });
@@ -564,9 +623,29 @@ const Eco = {
 };
 $("#eco").onchange = (e) => {
   const on = e.target.checked;
-  if (on && !confirm("Enable power saving?\n\n• telemetry once per minute\n• half speed\n• cameras 320×180 / 5 fps only\n• audio unavailable")) { e.target.checked = false; return; }
+  if (on && !confirm("Enable power saving?\n\n• telemetry 1×/minute\n• speed halved\n• cameras only 320×180 / 5 fps\n• audio unavailable")) { e.target.checked = false; return; }
   Eco.pendingT = Date.now();
   Eco.apply(on);
   send({ t: "eco", on });
   if (!on) send({ t: "tel", hz: +$("#telHz").value || 1 });
+};
+
+// ------------------------------------------------------------------ RTK corrections
+const Rtk = {
+  pendingT: 0,
+  setup(cfg) {
+    $("#rtkRow").hidden = !cfg.rtk;
+    $("#rtk").onchange = (e) => { this.pendingT = Date.now(); send({ t: "rtk", on: e.target.checked }); };
+  },
+  sync(rk, g) {
+    if (!rk || !rk.avail) return;
+    $("#rtkRow").hidden = false;
+    if (Date.now() - this.pendingT > 4000) $("#rtk").checked = !!rk.on;
+    const note = $("#rtkNote");
+    let msg = "";
+    if (g && g.variant && !g.rtk_capable) msg = `GPS module LC29H(${g.variant}) does not support RTK – corrections have no effect.`;
+    else if (rk.on && g && g.fix !== 4 && g.fix !== 5 && rk.state === "receiving") msg = "Corrections are arriving – RTK float/fix needs open sky and may take a minute.";
+    else if (rk.on && /^error/.test(rk.state)) msg = "Correction source: " + rk.state;
+    note.textContent = msg; note.hidden = !msg;
+  },
 };

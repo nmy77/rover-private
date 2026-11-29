@@ -106,3 +106,5 @@ body.login button{background:var(--acc);border:0;color:#062;font-weight:700;padd
 .econote{color:#e9d36a}
 body.eco .audiobox{opacity:.35;pointer-events:none}
 body.eco .preset,body.eco #telHz{opacity:.5;pointer-events:none}
+.mapylogo img{height:22px;display:block}
+.leaflet-control-layers{background:#171b1e;color:#e6e9eb;border:1px solid #262c30}

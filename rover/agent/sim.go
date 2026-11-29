@@ -1,6 +1,6 @@
 package main
 
-// Hardware simulation for testing on a PC: `roveragent -sim` (MCU, GPS, LTE) and `-simcam` (ffmpeg test pattern).
+// Hardware simulation for testing on a PC: `roveragent -sim` (MCU, GPS, LTE) and `-simcam` (ffmpeg testsrc).
 
 import (
 	"bufio"
@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"math/rand"
 	"os"
 	"os/exec"
 	"strconv"
@@ -18,13 +19,16 @@ import (
 )
 
 type simWorld struct {
-	mu            sync.Mutex
-	lat, lon, hdg float64
-	speed, ang    int16
-	lastCmd       time.Time
-	pr            *io.PipeReader
-	pw            *io.PipeWriter
-	parser        Parser
+	mu             sync.Mutex
+	lat, lon, hdg  float64
+	speed, ang     int16
+	lastCmd        time.Time
+	pr             *io.PipeReader
+	pw             *io.PipeWriter
+	parser         Parser
+	rtcmT          time.Time // last received RTK corrections (simulated RTK receiver)
+	rtkStart       time.Time
+	noiseE, noiseN float64 // slowly varying GPS error (m)
 }
 
 func newSimWorld() *simWorld {
@@ -56,9 +60,25 @@ func (p simPort) Write(b []byte) (int, error) {
 
 func (s *simWorld) mcuPort() io.ReadWriter { return simPort{s} }
 
+var invertSteer = os.Getenv("SIM_INVERT_STEER") == "1"
+var realisticCourse = os.Getenv("SIM_REALISTIC_COURSE") == "1"
+
 func (s *simWorld) run(g *GPS) {
 	t := time.NewTicker(100 * time.Millisecond)
 	n := 0
+	g.OnRTCM = func([]byte) {
+		s.mu.Lock()
+		if s.rtcmT.IsZero() || time.Since(s.rtcmT) > 5*time.Second {
+			s.rtkStart = time.Now()
+		}
+		s.rtcmT = time.Now()
+		s.mu.Unlock()
+	}
+	g.Parse(strings.TrimSpace(nmeaCmd("PQTMVERNO,LC29HDANR11A03S_SIM,2026/01/01,00:00:00")))
+	var truth *os.File
+	if fn := os.Getenv("SIM_TRUTH_FILE"); fn != "" {
+		truth, _ = os.Create(fn)
+	}
 	for range t.C {
 		n++
 		s.mu.Lock()
@@ -67,12 +87,35 @@ func (s *simWorld) run(g *GPS) {
 		}
 		v := float64(s.speed) / 100 * 1.2 // m/s
 		w := float64(s.ang) / 100 * 70    // deg/s (positive angular = right)
+		if realisticCourse {
+			// skid-steer chassis: turning eats the forward motion
+			v *= math.Max(0, 1-1.4*math.Abs(float64(s.ang))/100)
+		}
+		if invertSteer {
+			w = -w // test: inverted steering sense (SIM_INVERT_STEER=1)
+		}
 		s.hdg = math.Mod(s.hdg+w*0.1+360, 360)
 		d := v * 0.1
 		s.lat += d * math.Cos(s.hdg*math.Pi/180) / 111320
 		s.lon += d * math.Sin(s.hdg*math.Pi/180) / (111320 * math.Cos(s.lat*math.Pi/180))
 		sp, an, hdg, lat, lon := s.speed, s.ang, s.hdg, s.lat, s.lon
+		// receiver model: SBAS ~1 m wandering error, RTK float after 3 s of corrections, fix after 8 s
+		q, sigma := 2, 0.8
+		if !s.rtcmT.IsZero() && time.Since(s.rtcmT) < 5*time.Second {
+			if time.Since(s.rtkStart) > 8*time.Second {
+				q, sigma = 4, 0.02
+			} else if time.Since(s.rtkStart) > 3*time.Second {
+				q, sigma = 5, 0.25
+			}
+		}
+		s.noiseE = clamp(s.noiseE*0.995+rand.NormFloat64()*sigma*0.03, -2*sigma, 2*sigma)
+		s.noiseN = clamp(s.noiseN*0.995+rand.NormFloat64()*sigma*0.03, -2*sigma, 2*sigma)
+		nE, nN := s.noiseE, s.noiseN
 		s.mu.Unlock()
+		if truth != nil && n%2 == 0 { // true position for tests (SIM_TRUTH_FILE)
+			fmt.Fprintf(truth, "%.8f %.8f %.1f\n", lat, lon, hdg)
+		}
+		lat, lon = offsetLL(lat, lon, nE, nN)
 
 		p := make([]byte, 36)
 		binary.LittleEndian.PutUint16(p[0:], 82)
@@ -82,7 +125,17 @@ func (s *simWorld) run(g *GPS) {
 			binary.LittleEndian.PutUint16(p[2+2*i:], uint16(r))
 		}
 		binary.LittleEndian.PutUint16(p[14:], uint16(16384))
-		binary.LittleEndian.PutUint16(p[28:], uint16(int16(wrap360(hdg-25)))) // uncalibrated compass (-25 deg)
+		binary.LittleEndian.PutUint16(p[20:], uint16(int16(-w*16.4+rand.NormFloat64()*8))) // gyro z, counter-clockwise positive, with noise
+		// magnetometer with simulated hard-iron distortion (the parser reads mag at m[26..] = p[22..])
+		mrad := hdg * math.Pi / 180
+		mx := 480*math.Cos(mrad) + 300
+		my := 360*math.Sin(mrad) - 150
+		binary.LittleEndian.PutUint16(p[22:], uint16(int16(mx))) // mag x -> mag[0]
+		binary.LittleEndian.PutUint16(p[24:], uint16(int16(my))) // mag y -> mag[1]
+		binary.LittleEndian.PutUint16(p[26:], uint16(int16(40))) // mag z -> mag[2] (~ const.)
+		// uncalibrated MCU heading = atan2 of the distorted magnetometer (correct sign), m[32]=p[28]
+		mh := wrap360(math.Atan2(my, mx) * 180 / math.Pi)
+		binary.LittleEndian.PutUint16(p[28:], uint16(int16(mh)))
 		p[30] = 3
 		p[31] = 116
 		binary.LittleEndian.PutUint16(p[32:], 45)
@@ -102,8 +155,19 @@ func (s *simWorld) run(g *GPS) {
 			}
 			latS := fmt.Sprintf("%02d%07.4f", int(la), (la-float64(int(la)))*60)
 			lonS := fmt.Sprintf("%03d%07.4f", int(lo), (lo-float64(int(lo)))*60)
-			g.Parse(strings.TrimSpace(nmeaCmd(fmt.Sprintf("GNGGA,%s,%s,%s,%s,%s,1,14,0.8,152.0,M,45.0,M,,", hms, latS, ns, lonS, ew))))
-			g.Parse(strings.TrimSpace(nmeaCmd(fmt.Sprintf("GNRMC,%s,A,%s,%s,%s,%s,%.2f,%.1f,%s,,,A", hms, latS, ns, lonS, ew, math.Abs(v)/0.514444, hdg, now.Format("020106")))))
+			dage := ""
+			if q >= 4 {
+				dage = "1.0"
+			}
+			latS = fmt.Sprintf("%02d%010.7f", int(la), (la-float64(int(la)))*60)
+			lonS = fmt.Sprintf("%03d%010.7f", int(lo), (lo-float64(int(lo)))*60)
+			g.Parse(strings.TrimSpace(nmeaCmd(fmt.Sprintf("GNGGA,%s,%s,%s,%s,%s,%d,24,0.6,152.0,M,45.0,M,%s,", hms, latS, ns, lonS, ew, q, dage))))
+			g.Parse(strings.TrimSpace(nmeaCmd(fmt.Sprintf("GNGST,%s,1.0,1.0,1.0,0,%.3f,%.3f,%.3f", hms, sigma*0.7, sigma*0.7, sigma*1.5))))
+			crsField := fmt.Sprintf("%.1f", hdg)
+			if realisticCourse && math.Abs(v) < 0.36 { // a real GPS does not report the course at low speed
+				crsField = ""
+			}
+			g.Parse(strings.TrimSpace(nmeaCmd(fmt.Sprintf("GNRMC,%s,A,%s,%s,%s,%s,%.2f,%s,%s,,,A", hms, latS, ns, lonS, ew, math.Abs(v)/0.514444, crsField, now.Format("020106")))))
 		}
 	}
 }
@@ -146,7 +210,7 @@ func runSimCam() {
 		}
 		cam := atoi(1)
 		switch f[0] {
-		case "aud": // simulation: dashboard audio is looped back as the rover "microphone"
+		case "aud": // simulation: audio from the dashboard comes back as the rover "microphone" (loopback)
 			buf := make([]byte, cam)
 			if _, err := io.ReadFull(rd, buf); err != nil {
 				return
@@ -210,7 +274,7 @@ func runSimCam() {
 	}
 }
 
-// splitAnnexB splits an H.264 stream into access units at AUD (NAL type 9).
+// splitAnnexB splits the H.264 stream into access units by AUD (NAL type 9).
 func splitAnnexB(cam int, r io.Reader, t0 time.Time) {
 	br := bufio.NewReaderSize(r, 1<<20)
 	var cur bytes.Buffer

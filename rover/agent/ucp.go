@@ -1,11 +1,12 @@
 package main
 
-// UCP = "UART Control Protocol" between the RV1106 (Linux) and the STM32 (RT-Thread) on /dev/ttyS0, 115200 8N1.
-// Verified against the behaviour of the stock firmware and the public STM32 sources in
-// frodobots-org/earth-rover-mini (Software/STM32/applications/uart_mutex.c, ucp.h).
+// UCP = "UART Control Protocol" between the RV1106 (Linux) and the STM32 (RT-Thread) on
+// /dev/ttyS0, 115200 8N1. Verified by reverse-engineering frodobot.bin (DriverX::*,
+// uart_client_send) and from the frodobots-org/earth-rover-mini sources
+// (Software/STM32/applications/uart_mutex.c, ucp.h).
 //
 // Frame:  FD FF | len(u16 LE) id(u8) seq(u8) payload... | crc16(u16 LE)
-//   - len = length of the UCP message WITHOUT the FD FF prefix and WITHOUT the CRC (4-byte header + payload)
+//   - len = length of the UCP message WITHOUT the FD FF prefix and WITHOUT the CRC (i.e. 4 B header + payload)
 //   - CRC = CRC-16/MODBUS (init 0xFFFF) over FD FF + message, stored little-endian
 
 import (
@@ -28,7 +29,7 @@ const (
 
 var errShort = errors.New("ucp: short")
 
-// crc16 - CRC-16/MODBUS (the table-driven variant used by the firmware gives the same result).
+// crc16 - CRC-16/MODBUS (the table version in the firmware gives the same result).
 func crc16(data []byte) uint16 {
 	crc := uint16(0xFFFF)
 	for _, b := range data {
@@ -58,9 +59,9 @@ func frame(id, seq byte, payload []byte) []byte {
 	return buf
 }
 
-// MotorCtl - identical to the stock firmware motor command: len=0x14
+// MotorCtl - exactly like DriverX::ucp_driver_ctl: len=0x14
 //
-//	speed i16, angular i16, front_led i16, back_led i16, version u16 (MUST be 0, otherwise the MCU enters OTA mode!), 6 B reserved
+//	speed i16, angular i16, front_led i16, back_led i16, version u16 (MUST be 0, otherwise the MCU starts OTA!), 6 B reserved
 func encodeMotor(seq byte, speed, angular int16, lamp bool) []byte {
 	p := make([]byte, 16)
 	binary.LittleEndian.PutUint16(p[0:], uint16(speed))
@@ -77,7 +78,7 @@ func encodeMotor(seq byte, speed, angular int16, lamp bool) []byte {
 
 func encodePing(seq byte) []byte { return frame(UcpKeepAlive, seq, nil) }
 
-// encodeImuCal: type 1 = magnetometer (compass), 2 = accelerometer/gyro. start=true -> 0x03, false -> 0x04
+// encodeImuCal: typ 1 = magnetometer (compass), 2 = accelerometer/gyro. start=true -> 0x03, false -> 0x04
 func encodeImuCal(seq byte, typ byte, start bool) []byte {
 	id := byte(UcpImuCalEnd)
 	if start {
@@ -86,7 +87,7 @@ func encodeImuCal(seq byte, typ byte, start bool) []byte {
 	return frame(id, seq, []byte{typ})
 }
 
-// Report - message 0x05 from the MCU (offsets inside the UCP message, i.e. counted from len):
+// Report - message 0x05 from the MCU (offsets within the UCP message, i.e. from len):
 //
 //	+4 battery %(u16) +6 rpm[4] +14 acc[3] (Q14 = g) +20 gyro[3] (/16.4 = deg/s)
 //	+26 mag[3] +32 heading(i16) +34 power(u8) +35 voltage*10(u8) +36 current*100(u16) +38 mcu_version(u16)
@@ -135,10 +136,10 @@ func copysign(a, b float64) float64 {
 	return a
 }
 
-// Parser - streaming frame parser for the UART.
+// Parser - streaming parser of UART frames.
 type Parser struct{ buf []byte }
 
-// Feed returns complete UCP messages (without FD FF and CRC) that have a valid CRC.
+// Feed returns complete UCP messages (without FD FF and without CRC) that have a valid CRC.
 func (p *Parser) Feed(data []byte) (msgs [][]byte, crcErr int) {
 	p.buf = append(p.buf, data...)
 	for {

@@ -4,11 +4,13 @@ rover-private server - relay, dashboard and storage for EarthRover Mini+ rovers 
   rover (roveragent)  --wss-->  /ws/rover   (Bearer ROVER_TOKEN)
   browser             --wss-->  /ws/ui      (session cookie after logging in with DASH_PASSWORD)
 
-The server only relays messages, counts data usage, stores GPS tracks and snapshots, and switches
-cameras/audio off when nobody is watching.
+The server only relays messages, counts data usage, stores GPS tracks and snapshots, relays RTK
+corrections, and switches cameras/audio off when nobody is watching.
 Run:  uvicorn app:app --host 0.0.0.0 --port 8080   (behind a TLS reverse proxy such as Caddy)
 """
 import asyncio
+import base64
+import math
 import hashlib
 import hmac
 import json
@@ -17,6 +19,7 @@ import secrets
 import time
 from datetime import date
 from pathlib import Path
+from urllib.parse import unquote, urlparse
 
 from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response
@@ -39,8 +42,12 @@ for part in os.environ.get("ROVER_TOKEN", "").split(","):
 DASH_PASSWORD = os.environ.get("DASH_PASSWORD", "")
 SECRET = os.environ.get("SECRET") or secrets.token_hex(16)
 AUTO_OFF_SEC = float(os.environ.get("AUTO_OFF_SEC", "20"))
-IDLE_TEL_HZ = float(os.environ.get("IDLE_TEL_HZ", "0.1"))  # telemetry rate without viewers (0.1 = every 10 s)
+IDLE_TEL_HZ = float(os.environ.get("IDLE_TEL_HZ", "0.1"))  # telemetry with no viewer (0.1 = every 10 s)
 COOKIE = "rover_session"
+MAPY_API_KEY = os.environ.get("MAPY_API_KEY", "").strip()  # optional: mapy.com map tiles (basic/outdoor/aerial)
+RTK_SOURCE = os.environ.get("RTK_SOURCE", "").strip()  # ntrip://user:pass@host:2101/MOUNT or tcp://host:port
+RTK_DEFAULT = os.environ.get("RTK_DEFAULT", "off").lower() in ("1", "on", "yes", "true")
+RTK_GGA_SEC = float(os.environ.get("RTK_GGA_SEC", "10"))  # how often to send the rover position to the caster (VRS)
 SNAPS = DATA / "snaps"
 
 if not ROVER_TOKENS or not DASH_PASSWORD:
@@ -76,11 +83,11 @@ def rover_auth_ok(rid: str, auth: str | None) -> bool:
     return bool(want) and hmac.compare_digest(tok, want)
 
 
-# ---------------------------------------------------------------- stav
+# ---------------------------------------------------------------- state
 
 
 class Usage:
-    """Daily data counter (bytes received from the rover = LTE uplink)."""
+    """Data counter (bytes received from the rover = LTE uplink) per day."""
 
     def __init__(self):
         self.path = DATA / "usage.json"
@@ -123,6 +130,8 @@ class Rover:
         self.last_snap: dict[int, bytes] = {}
         self.no_viewer_since: float | None = time.time()
         self.cams_off_sent = False
+        self.rtk_on = rtk_pref.get(rid, RTK_DEFAULT)
+        self.rtk_bytes = 0
 
     async def send(self, obj: dict):
         async with self.send_lock:
@@ -132,6 +141,12 @@ class Rover:
         async with self.send_lock:
             await self.ws.send_bytes(b)
 
+
+RTK_PREF_FILE = DATA / "rtk.json"
+try:
+    rtk_pref: dict[str, bool] = json.loads(RTK_PREF_FILE.read_text())
+except Exception:
+    rtk_pref = {}
 
 rovers: dict[str, Rover] = {}
 uis: dict[WebSocket, dict] = {}  # ws -> {"rover": id, "cams": set()}
@@ -154,9 +169,12 @@ def add_track(r: Rover, gps: dict):
         return
     pt = [round(gps["lat"], 7), round(gps["lon"], 7), int(time.time())]
     if r.track:
-        la, lo, _ = r.track[-1]
-        # store only when moved more than ~2 m
-        if abs(la - pt[0]) < 2e-5 and abs(lo - pt[1]) < 3e-5:
+        la, lo = r.track[-1][0], r.track[-1][1]
+        # store a point after ~2 m of motion (0.3 m at RTK-level accuracy)
+        step = 0.3 if 0 < (gps.get("acc") or 9) < 0.3 else 2.0
+        dy = (pt[0] - la) * 111320
+        dx = (pt[1] - lo) * 111320 * math.cos(math.radians(la))
+        if math.hypot(dx, dy) < step:
             return
     r.track.append(pt)
     r.track = r.track[-5000:]
@@ -165,8 +183,8 @@ def add_track(r: Rover, gps: dict):
 
 
 async def ui_broadcast(rid: str, obj=None, binary: bytes | None = None, cam: int | None = None):
-    """Non-blocking fan-out - every browser has its own queue; a slow client drops video until
-    the next keyframe without slowing down the others."""
+    """Non-blocking broadcast - each browser has its own queue; a slow client drops video until
+    the next keyframe, which does not slow the others down."""
     txt = json.dumps(obj) if obj is not None else None
     for st in list(uis.values()):
         if st.get("rover") != rid:
@@ -175,7 +193,7 @@ async def ui_broadcast(rid: str, obj=None, binary: bytes | None = None, cam: int
         if binary is not None:
             if cam is None or cam not in st["cams"]:
                 continue
-            if cam == 2:  # audio - no keyframes, drop when congested
+            if cam == 2:  # audio - no waiting for a keyframe, drop on saturation
                 if q.qsize() < 60:
                     q.put_nowait(binary)
                 continue
@@ -213,9 +231,9 @@ def viewers(rid: str) -> int:
 # ---------------------------------------------------------------- HTTP
 
 LOGIN_HTML = """<!doctype html><html lang=en><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1">
-<title>Rover - login</title><link rel=stylesheet href=/static/style.css>
+<title>Rover - sign in</title><link rel=stylesheet href=/static/style.css>
 <body class=login><form method=post action=/login><h1>Rover</h1>
-<input type=password name=password placeholder="Password" autofocus><button>Log in</button>{err}</form></body></html>"""
+<input type=password name=password placeholder="Password" autofocus><button>Sign in</button>{err}</form></body></html>"""
 
 
 @app.get("/login", response_class=HTMLResponse)
@@ -253,6 +271,13 @@ async def index(request: Request):
     if not session_ok(request.cookies.get(COOKIE)):
         return RedirectResponse("/login", status_code=303)
     return FileResponse(BASE / "static" / "index.html")
+
+
+@app.get("/api/config")
+async def api_config(request: Request):
+    if not session_ok(request.cookies.get(COOKIE)):
+        return JSONResponse({"error": "auth"}, status_code=401)
+    return {"mapy_key": MAPY_API_KEY, "rtk": bool(RTK_SOURCE)}
 
 
 @app.get("/api/rovers")
@@ -321,7 +346,7 @@ async def ws_rover(ws: WebSocket):
                 b = msg["bytes"]
                 cam = b[0]
                 usage.add(rid, "audio" if cam == 2 else "video", len(b))
-                if b[1] & 2:  # JPEG snapshot -> save to disk
+                if b[1] & 2:  # JPEG snapshot -> store on disk
                     r.last_snap[cam] = b[8:]
                     SNAPS.mkdir(exist_ok=True)
                     fn = f"{rid}_{('front', 'rear')[cam] if cam < 2 else cam}_{time.strftime('%Y%m%d_%H%M%S')}.jpg"
@@ -338,7 +363,9 @@ async def ws_rover(ws: WebSocket):
                 if o.get("t") == "tel":
                     r.tel = o
                     add_track(r, o.get("gps"))
-                    o["srv"] = {"today": usage.today(rid), "month": usage.month(rid), "viewers": viewers(rid)}
+                    o["srv"] = {"today": usage.today(rid), "month": usage.month(rid), "viewers": viewers(rid),
+                                "rtk": {"avail": bool(RTK_SOURCE), "on": r.rtk_on, "state": rtk.state,
+                                        "bytes": r.rtk_bytes}}
                 await ui_broadcast(rid, o)
     except WebSocketDisconnect:
         pass
@@ -401,7 +428,7 @@ async def ws_ui(ws: WebSocket):
             except Exception:
                 continue
             t = o.get("t")
-            if t == "clear_track":  # permanently delete the movement history (memory + files)
+            if t == "clear_track":  # permanent deletion of the motion history (memory + files)
                 rid = st["rover"]
                 if rid:
                     r = rovers.get(rid)
@@ -411,14 +438,24 @@ async def ws_ui(ws: WebSocket):
                     for f in DATA.glob(f"track_{rid}_*.jsonl"):
                         f.unlink(missing_ok=True)
                         n += 1
-                    print(f"[track] {rid}: history deleted ({n} files)")
+                    print(f"[track] {rid}: history cleared ({n} files)")
                     await ui_broadcast(rid, {"t": "track_cleared"})
+                continue
+            if t == "rtk":  # RTK corrections on/off for the selected rover
+                rid = st["rover"]
+                if rid:
+                    rtk_pref[rid] = bool(o.get("on"))
+                    RTK_PREF_FILE.write_text(json.dumps(rtk_pref))
+                    r = rovers.get(rid)
+                    if r:
+                        r.rtk_on = rtk_pref[rid]
+                    print(f"[rtk] {rid}: corrections {'on' if rtk_pref[rid] else 'off'}")
                 continue
             if t == "select":
                 st["cams"] = set()
                 await attach(o.get("rover"))
                 continue
-            if t == "sub":  # which streams this browser wants to receive
+            if t == "sub":  # which cameras this browser wants to receive
                 new = {i for i, n in enumerate(("front", "rear", "audio")) if n in (o.get("cams") or [])}
                 added = new - st["cams"]
                 st["cams"] = new
@@ -449,7 +486,7 @@ async def ws_ui(ws: WebSocket):
 
 
 async def housekeeping():
-    """When nobody watches a rover for AUTO_OFF_SEC seconds -> switch cameras/audio off (saves LTE data)."""
+    """When nobody watches a rover for AUTO_OFF_SEC seconds -> turn the cameras off (saves LTE data)."""
     while True:
         await asyncio.sleep(2)
         usage.flush()
@@ -475,11 +512,123 @@ async def housekeeping():
                 await r.send({"t": "mic", "on": False})
                 await r.send({"t": "spk", "on": False})
                 await r.send({"t": "stop"})
-                await r.send({"t": "tel", "hz": IDLE_TEL_HZ})  # sparse telemetry is enough without viewers
+                await r.send({"t": "tel", "hz": IDLE_TEL_HZ})  # no viewer -> sparse telemetry is enough
                 r.cams_off_sent = True
-                print(f"[auto-off] {r.id}: no viewers -> cameras off")
+                print(f"[auto-off] {r.id}: no viewer -> cameras off")
+
+
+# ---------------------------------------------------------------- RTK corrections (NTRIP / TCP)
+
+
+def nmea_gga(lat: float, lon: float, alt: float = 0.0) -> str:
+    """Minimal GGA sentence with the rover position (network/VRS casters need it)."""
+    t = time.gmtime()
+    hms = f"{t.tm_hour:02d}{t.tm_min:02d}{t.tm_sec:02d}.00"
+    la, lo = abs(lat), abs(lon)
+    lat_s = f"{int(la):02d}{(la - int(la)) * 60:08.5f}"
+    lon_s = f"{int(lo):03d}{(lo - int(lo)) * 60:08.5f}"
+    body = (f"GPGGA,{hms},{lat_s},{'N' if lat >= 0 else 'S'},{lon_s},{'E' if lon >= 0 else 'W'},"
+            f"1,12,1.0,{alt:.1f},M,0.0,M,,")
+    cs = 0
+    for ch in body:
+        cs ^= ord(ch)
+    return f"${body}*{cs:02X}\r\n"
+
+
+class RTKRelay:
+    """A single correction source (an NTRIP caster or a plain TCP source, e.g. your own base) for all
+    rovers with RTK enabled. Connected only while at least one such rover is online."""
+
+    def __init__(self, source: str):
+        self.src = urlparse(source) if source else None
+        self.state = "disabled" if not source else "idle"
+        self.bytes = 0
+
+    def wanted(self) -> list[Rover]:
+        return [r for r in rovers.values() if r.rtk_on]
+
+    def gga(self) -> bytes | None:
+        for r in self.wanted():
+            g = (r.tel or {}).get("gps") or {}
+            if g.get("fix", 0) > 0:
+                return nmea_gga(g["lat"], g["lon"], g.get("alt", 0)).encode()
+        return None
+
+    async def connect(self):
+        u = self.src
+        port = u.port or (2101 if u.scheme == "ntrip" else 0)
+        rd, wr = await asyncio.wait_for(asyncio.open_connection(u.hostname, port), 10)
+        if u.scheme == "ntrip":
+            mount = u.path.lstrip("/")
+            hdr = [f"GET /{mount} HTTP/1.0", "User-Agent: NTRIP rover-private/1.1", "Accept: */*",
+                   "Connection: close"]
+            if u.username:
+                cred = f"{unquote(u.username)}:{unquote(u.password or '')}"
+                hdr.append("Authorization: Basic " + base64.b64encode(cred.encode()).decode())
+            wr.write(("\r\n".join(hdr) + "\r\n\r\n").encode())
+            await wr.drain()
+            first = (await asyncio.wait_for(rd.readline(), 10)).decode(errors="replace").strip()
+            if "200" not in first or first.startswith("SOURCETABLE"):
+                wr.close()
+                raise ConnectionError(f"caster replied '{first[:60]}' (check the mountpoint/credentials)")
+            if first.startswith("HTTP"):
+                while (await asyncio.wait_for(rd.readline(), 10)).strip():
+                    pass
+        return rd, wr
+
+    async def run(self):
+        if not self.src:
+            return
+        backoff = 5
+        while True:
+            if not self.wanted():
+                self.state = "idle"
+                await asyncio.sleep(1)
+                continue
+            wr = None
+            try:
+                self.state = "connecting"
+                rd, wr = await self.connect()
+                self.state = "connected"
+                print(f"[rtk] connected to {self.src.hostname}")
+                backoff = 5
+                last_gga = 0.0
+                while self.wanted():
+                    if self.src.scheme == "ntrip" and time.time() - last_gga > RTK_GGA_SEC:
+                        g = self.gga()
+                        if g:
+                            wr.write(g)
+                            await wr.drain()
+                            last_gga = time.time()
+                    data = await asyncio.wait_for(rd.read(4096), 30)
+                    if not data:
+                        raise ConnectionError("source closed the connection")
+                    self.bytes += len(data)
+                    self.state = "receiving"
+                    for r in self.wanted():
+                        try:
+                            await asyncio.wait_for(r.send_bytes(b"\x20" + data), 2)
+                            r.rtk_bytes += len(data)
+                            usage.add(r.id, "rtk", len(data))
+                        except Exception:
+                            pass
+            except Exception as e:
+                self.state = f"error: {e or type(e).__name__}"[:120]
+                print(f"[rtk] {self.state}")
+                await asyncio.sleep(backoff)
+                backoff = min(backoff * 2, 60)
+            finally:
+                if wr:
+                    try:
+                        wr.close()
+                    except Exception:
+                        pass
+
+
+rtk = RTKRelay(RTK_SOURCE)
 
 
 @app.on_event("startup")
 async def _startup():
     asyncio.create_task(housekeeping())
+    asyncio.create_task(rtk.run())

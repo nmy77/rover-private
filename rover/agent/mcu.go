@@ -8,9 +8,9 @@ import (
 	"time"
 )
 
-// MCU - STM32 control over UCP. Safety:
-//   - the MCU stops the motors by itself when no byte arrives for 500 ms (uart_mutex.c "Communication timeout").
-//   - the agent additionally stops when no `drive` command arrives from the dashboard for DriveTimeout.
+// MCU - controlling the STM32 over UCP. Safety:
+//   - the MCU stops the motors itself if no byte arrives for 500 ms (uart_mutex.c "Communication timeout").
+//   - the agent additionally stops if no `drive` command arrives from the dashboard for longer than DriveTimeout.
 type MCU struct {
 	port io.ReadWriter
 	wmu  sync.Mutex
@@ -22,17 +22,20 @@ type MCU struct {
 	lamp      bool
 	lastDrive time.Time
 	moving    bool
-	maxSpeed  float64 // 0..1 speed limit
-	ecoFactor float64 // 0.5 in power-saving mode, 1 otherwise
+	maxSpeed  float64 // 0..1 speed cap
+	ecoFactor float64 // 0.5 in power-saving mode, otherwise 1
 
 	DriveTimeout time.Duration
 	OnReport     func(*Report)
 
-	statMu  sync.Mutex
-	lastRx  time.Time
-	pongs   int
-	crcErrs int
-	lastRep *Report
+	statMu   sync.Mutex
+	lastRx   time.Time
+	pongs    int
+	crcErrs  int
+	lastRep  *Report
+	chgMu    sync.Mutex
+	chgSmp   []chgSample
+	charging bool
 }
 
 func NewMCU(port io.ReadWriter) *MCU {
@@ -56,12 +59,12 @@ func (m *MCU) sendMotor(speed, ang int16, lamp bool) {
 	m.write(encodeMotor(s, speed, ang, lamp))
 }
 
-// Drive: lin, ang in -1..1 (same convention as the FrodoBots SDK:
-// speed = lin*100, angular = -ang*100, exactly like the stock firmware; positive ang = turn left).
+// Drive: lin, ang in the range -1..1 (the same convention as the Frodobots SDK / Agora RTM:
+// speed = lin*100, angular = -ang*100 -> exactly like Agora::OnRtmData -> DriverX::OnNotify(0x19)).
 func (m *MCU) Drive(lin, ang float64) {
 	m.mu.Lock()
 	lin = clamp(lin, -1, 1) * m.maxSpeed * m.ecoFactor
-	ang = clamp(ang, -1, 1) * math.Max(m.ecoFactor, 0.7) // turning only slightly slower so the rover stays manoeuvrable
+	ang = clamp(ang, -1, 1) * math.Max(m.ecoFactor, 0.7) // turning only slightly slower, so it can still manoeuvre
 	m.speed = int16(math.Round(lin * 100))
 	m.angular = int16(math.Round(-ang * 100))
 	m.lastDrive = time.Now()
@@ -72,6 +75,19 @@ func (m *MCU) Stop() {
 	m.mu.Lock()
 	m.speed, m.angular = 0, 0
 	m.lastDrive = time.Time{}
+	m.mu.Unlock()
+}
+
+// DriveKick: a short breakaway impulse to overcome static friction. Unlike Drive it BYPASSES the
+// max-speed cap for the forward component (uses at least 0.85), so the rover breaks free even with
+// a low cap. Called only for ~0.5 s when the wheels are stopped despite a command.
+func (m *MCU) DriveKick(lin, ang float64) {
+	m.mu.Lock()
+	lin = clamp(lin, -1, 1) * math.Max(m.maxSpeed, 0.85) * m.ecoFactor
+	ang = clamp(ang, -1, 1) * math.Max(m.ecoFactor, 0.7)
+	m.speed = int16(math.Round(lin * 100))
+	m.angular = int16(math.Round(-ang * 100))
+	m.lastDrive = time.Now()
 	m.mu.Unlock()
 }
 
@@ -110,7 +126,7 @@ func (m *MCU) ImuCalibrate(typ byte, start bool) {
 
 func (m *MCU) Run(stop <-chan struct{}) {
 	go m.readLoop(stop)
-	drive := time.NewTicker(100 * time.Millisecond) // 10 Hz like the stock firmware (MCU source: "Motor control packet (100ms)")
+	drive := time.NewTicker(100 * time.Millisecond) // 10 Hz like the original (MCU comment: "Motor control packet (100ms)")
 	ping := time.NewTicker(1 * time.Second)
 	defer drive.Stop()
 	defer ping.Stop()
@@ -185,6 +201,7 @@ func (m *MCU) readLoop(stop <-chan struct{}) {
 					m.statMu.Lock()
 					m.lastRep = r
 					m.statMu.Unlock()
+					m.updateCharge(r.Battery)
 					if m.OnReport != nil {
 						m.OnReport(r)
 					}
@@ -196,17 +213,48 @@ func (m *MCU) readLoop(stop <-chan struct{}) {
 	}
 }
 
-type MCUStatus struct {
-	Online  bool    `json:"online"`
-	CrcErr  int     `json:"crc_err"`
-	Lamp    bool    `json:"lamp"`
-	Speed   int16   `json:"cmd_speed"`
-	Angular int16   `json:"cmd_ang"`
-	MaxSpd  float64 `json:"max_speed"`
-	Report  *Report `json:"rep,omitempty"`
+type chgSample struct {
+	t time.Time
+	b int
 }
 
-// Heading - compass heading (degrees) from the MCU report, if fresh.
+// updateCharge - detects charging from the battery-percentage trend (rising = charging).
+// The rover has no system-level charging signal, only the percentage from the MCU.
+func (m *MCU) updateCharge(bat int) {
+	if bat <= 0 || bat > 100 {
+		return
+	}
+	m.chgMu.Lock()
+	defer m.chgMu.Unlock()
+	now := time.Now()
+	m.chgSmp = append(m.chgSmp, chgSample{now, bat})
+	for len(m.chgSmp) > 1 && now.Sub(m.chgSmp[0].t) > 180*time.Second {
+		m.chgSmp = m.chgSmp[1:]
+	}
+	for _, sm := range m.chgSmp {
+		if now.Sub(sm.t) >= 50*time.Second {
+			if bat-sm.b >= 1 {
+				m.charging = true
+			} else if bat-sm.b <= -1 {
+				m.charging = false
+			}
+			break
+		}
+	}
+}
+
+type MCUStatus struct {
+	Online   bool    `json:"online"`
+	CrcErr   int     `json:"crc_err"`
+	Lamp     bool    `json:"lamp"`
+	Speed    int16   `json:"cmd_speed"`
+	Angular  int16   `json:"cmd_ang"`
+	MaxSpd   float64 `json:"max_speed"`
+	Report   *Report `json:"rep,omitempty"`
+	Charging bool    `json:"charging"`
+}
+
+// Heading - compass from the MCU report (deg), if fresh.
 func (m *MCU) Heading() (int, bool) {
 	m.statMu.Lock()
 	defer m.statMu.Unlock()
@@ -222,11 +270,24 @@ func (m *MCU) Status() MCUStatus {
 	m.statMu.Unlock()
 	m.mu.Lock()
 	st.Lamp, st.MaxSpd = m.lamp, m.maxSpeed
+	m.chgMu.Lock()
+	st.Charging = m.charging
+	m.chgMu.Unlock()
 	if !m.lastDrive.IsZero() && time.Since(m.lastDrive) < m.DriveTimeout {
 		st.Speed, st.Angular = m.speed, m.angular
 	}
 	m.mu.Unlock()
 	return st
+}
+
+// Cmd - the command currently being sent to the motors (raw values: speed = lin*100, angular = -ang*100; positive angular = right).
+func (m *MCU) Cmd() (int16, int16) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.lastDrive.IsZero() || time.Since(m.lastDrive) >= m.DriveTimeout {
+		return 0, 0
+	}
+	return m.speed, m.angular
 }
 
 func clamp(v, lo, hi float64) float64 {

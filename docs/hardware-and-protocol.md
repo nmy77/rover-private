@@ -88,9 +88,32 @@ Lessons learned:
 * Playback: Opus → AO with AGC (`config_aoagc.json`); the amplifier is switched off when the speaker is off.
 * Browser: WebCodecs `AudioEncoder`/`AudioDecoder` + `AudioWorklet`, resampled to 16 kHz if needed.
 
+## GPS receiver
+
+The Quectel LC29H outputs NMEA at 1 Hz. The agent enables GGA, RMC and GST, disables the other sentences,
+queries the firmware version (`$PQTMVERNO`, `$PAIR021`) to detect the variant, and can set the fix interval
+with `$PAIR050` (`GPS_FIX_MS`). RTCM3 corrections for RTK variants are written to the same UART.
+
 ## Navigation
 
-Heading comes from the MCU compass plus an offset learned from the GPS course while driving straight
-(compensates mounting/declination errors). The controller turns towards the next waypoint with a
-proportional turn rate limited by `NAV_TURN`; a waypoint counts as reached inside the arrival radius
-(tightened automatically with an RTK fix). Consumer GPS accuracy is ~1–3 m, so radii below 1.5 m are not useful.
+See [architecture.md](architecture.md#navigation-and-heading): position extrapolation, compass-primary
+heading (calibrated magnetometer + a north offset learned from the GPS course, with the course derived from
+RTK position deltas rather than the NMEA RMC field), pure-pursuit arcs with a breakaway kick, and pass
+detection. Consumer GPS without RTK is accurate to ~1 m, so arrival radii below 1 m only make sense with an
+RTK fix.
+
+## Modem and SIM slots
+
+The LTE modem is a Quectel EG25-G. Its AT port is `/dev/ttyUSB3` (not `ttyUSB2`); `quectel-CM` drives the
+data connection over QMI/`wwan0` and does not hold the AT port, so `AT` commands can be sent to `ttyUSB3`
+directly. The board has **two physical SIM slots**, but both are wired to the module's UIM1 line, so either
+slot can be used for a single SIM — whichever one holds the card works. The module's second UIM line
+(`AT+QDSIM=1`) is not connected on this board, so **software dual-SIM / automatic failover is not possible**;
+there is no SIM-select GPIO either (confirmed from `/sys/kernel/debug/gpio` and the device tree).
+
+## Battery and charging
+
+The battery is managed by the motor MCU, and Linux exposes no charge state (`/sys/class/power_supply` is
+empty). The agent therefore infers charging from the **battery-percentage trend** reported in the UCP report
+(id `0x05`): a rise of ≥ 1 % over roughly a minute is treated as charging and surfaced as a *charging* pill
+in the dashboard. Voltage and current from the report are shown as-is.

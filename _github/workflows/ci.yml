@@ -1,0 +1,58 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  agent:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: rover/agent
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.22"
+          cache-dependency-path: rover/agent/go.sum
+      - run: gofmt -l . | tee /dev/stderr | (! read)
+      - run: go vet ./...
+      - run: go test ./...
+      - name: Build for the rover (linux/armv7, static)
+        run: GOOS=linux GOARCH=arm GOARM=7 CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o roveragent .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: roveragent-linux-armv7
+          path: rover/agent/roveragent
+
+  server:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.22"
+          cache-dependency-path: rover/agent/go.sum
+      - run: sudo apt-get update && sudo apt-get install -y ffmpeg
+      - run: pip install -r server/requirements.txt websockets
+      - run: python -m py_compile server/app.py tests/e2e_test.py
+      - run: node --check server/static/app.js
+      - name: End-to-end test with the hardware simulator
+        run: |
+          (cd server && ROVER_TOKEN=testtoken DASH_PASSWORD=password SECRET=ci DATA_DIR=/tmp/data \
+            uvicorn app:app --port 8080 > /tmp/server.log 2>&1 &)
+          printf 'SERVER_URL=ws://127.0.0.1:8080/ws/rover\nROVER_ID=sim1\nROVER_TOKEN=testtoken\n' > /tmp/agent.env
+          (cd rover/agent && go build -o /tmp/roveragent . && /tmp/roveragent -sim -config /tmp/agent.env > /tmp/agent.log 2>&1 &)
+          sleep 6
+          python tests/e2e_test.py http://127.0.0.1:8080 || (cat /tmp/server.log /tmp/agent.log; exit 1)
+          python tests/nav_test.py http://127.0.0.1:8080 --radius 1.5 || (tail -50 /tmp/agent.log; exit 1)
+
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -t rover-server server

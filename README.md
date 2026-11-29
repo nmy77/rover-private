@@ -22,10 +22,11 @@ Nothing is written to the rover's read-only root filesystem. Private mode uses b
 |---|---|
 | **Video** | Front and rear cameras, H.264 decoded in the browser (WebCodecs). Per-camera on/off and presets from 320×180 @ 5 fps / 120 kb/s up to 1280×720 @ 20 fps. One-shot JPEG snapshots shown as a still overlay and saved on the server. |
 | **Data saving** | Cameras and audio switch off automatically when nobody is watching; sparse telemetry without viewers; live data counters (today / this month). |
-| **Map** | Leaflet/OpenStreetMap with the rover position and heading, stored GPS track (with a button to delete it). |
+| **Map** | OpenStreetMap or Mapy.com (aerial imagery up to zoom 19, basic, outdoor) with the rover position, heading and an accuracy circle; stored GPS track (with a button to delete it). |
+| **Positioning** | GPS module detection, accuracy estimate, optional **RTK corrections** (NTRIP caster or your own base station) relayed by the server for centimetre accuracy on RTK-capable modules. |
 | **Driving** | Virtual joystick, W A S D / arrow keys, speed limit, emergency stop (space). 10 Hz command stream with a 500 ms watchdog in the MCU. |
 | **Audio** | Listen to the rover microphone, rover speaker on/off with volume, push-to-talk (hold button or `T`, or toggle). Opus 16 kHz, echo cancellation on the rover. |
-| **Waypoints** | Click points on the map; the rover drives through them and stops at the last one. Pause/resume/abort, adjustable speed and arrival radius; pauses automatically on manual input or link loss. |
+| **Waypoints** | Click points on the map; the rover follows the lines between them and stops at the last one. Fused gyro/GPS/compass heading, GPS latency compensation, pass detection. Pause/resume/abort, adjustable speed and arrival radius; pauses automatically on manual input or link loss. |
 | **Power saving** | One switch: telemetry once per minute, half speed, lowest camera resolution only, audio disabled, fewer LTE wake-ups. Persists across agent restarts. |
 | **Lights & service** | Headlight toggle, compass calibration, restart agent, reboot rover. |
 | **Connectivity** | Wi-Fi or LTE (Quectel EG25-G). The rover only makes an outbound `wss://` connection, so no public IP or port forwarding is needed on the rover side. |
@@ -100,6 +101,7 @@ dist/           (not in git) release binaries for the rover
 | [install-rover.md](docs/install-rover.md) | ADB access, deploying, CA bundle, autostart, reverting |
 | [deploy-server.md](docs/deploy-server.md) | Local, VPS/Azure, Synology NAS, LTE considerations |
 | [usage.md](docs/usage.md) | Dashboard, audio, waypoints, power saving, data usage |
+| [rtk.md](docs/rtk.md) | Precise positioning: RTK corrections, base station, navigation accuracy, maps |
 | [building.md](docs/building.md) | Building roveragent and camstream from source |
 | [troubleshooting.md](docs/troubleshooting.md) | Common problems and fixes |
 | [privacy-notes.md](docs/privacy-notes.md) | What the stock firmware connects to and what private mode disables |

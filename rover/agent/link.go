@@ -15,8 +15,8 @@ import (
 	"github.com/gorilla/websocket"
 )
 
-// Link - outgoing WebSocket (wss) connection from the rover to YOUR server. Works behind LTE CGNAT,
-// no public IP on the rover is needed. No Agora, no AWS IoT, no vendor reverse tunnel.
+// Link - outbound WebSocket (wss) connection from the rover to YOUR OWN server. Works over CGNAT
+// LTE, the rovers need no public IP. No Agora, no AWS IoT, no chisel tunnel to the manufacturer.
 type Link struct {
 	URL      string
 	Token    string
@@ -32,7 +32,7 @@ type Link struct {
 	telEvery time.Duration
 	EcoFile  string
 	eco      bool
-	telReq   time.Duration // telemetry rate requested by the dashboard (outside eco mode)
+	telReq   time.Duration // telemetry requested by the dashboard (outside eco)
 
 	mu         sync.Mutex
 	conn       *websocket.Conn
@@ -59,8 +59,8 @@ func (l *Link) Run() {
 	for {
 		err := l.session()
 		log.Printf("link down: %v", err)
-		// safety + data saving: on link loss stop motors and cameras
-		// (a running waypoint mission continues until NAV_LINK_TIMEOUT_S expires)
+		// safety + data saving: on a link loss stop the motors and cameras
+		// (a running waypoint mission continues until NAV_LINK_TIMEOUT_S elapses)
 		l.Nav.SetLink(false)
 		l.MCU.Stop()
 		l.Cams.StopAll()
@@ -128,9 +128,13 @@ func (l *Link) session() error {
 		l.mu.Unlock()
 		c.SetReadDeadline(time.Now().Add(l.readTimeout()))
 		if typ == websocket.BinaryMessage {
-			// 0x10 = audio from the dashboard for the speaker: [0x10 flags rsv rsv | ts u32 | opus]
+			// 0x10 = audio from the dashboard to the speaker: [0x10 flags rsv rsv | ts u32 | opus]
 			if len(msg) > 8 && msg[0] == 0x10 {
 				l.Cams.SpeakerAudio(msg[8:])
+			}
+			// 0x20 = RTK corrections (RTCM3) forwarded by the server -> GPS receiver
+			if len(msg) > 1 && msg[0] == 0x20 {
+				l.GPS.WriteRTCM(msg[1:])
 			}
 			continue
 		}
@@ -199,6 +203,10 @@ func (l *Link) writer(c *websocket.Conn, done chan struct{}) {
 	}
 }
 
+func (l *Link) sendToast(msg string) {
+	l.sendJSON(map[string]any{"t": "err", "msg": msg})
+}
+
 func (l *Link) sendJSON(v any) {
 	b, _ := json.Marshal(v)
 	l.mu.Lock()
@@ -213,7 +221,7 @@ func (l *Link) sendJSON(v any) {
 	}
 }
 
-// onVideo: on a congested LTE uplink, frames are dropped until the next keyframe (no smeared P-frames).
+// onVideo: on a saturated LTE uplink it drops frames until the next keyframe (no smeared P-frames).
 func (l *Link) onVideo(p Packet) {
 	if p.Cam == CamAudio {
 		b := make([]byte, 8+len(p.Data))
@@ -227,7 +235,7 @@ func (l *Link) onVideo(p Packet) {
 		if q != nil {
 			select {
 			case q <- b:
-			default: // congested - drop audio rather than let latency grow
+			default: // saturated - audio is dropped rather than letting latency grow
 			}
 		}
 		return
@@ -282,7 +290,7 @@ func (l *Link) telemetryLoop(done chan struct{}) {
 		l.mu.Lock()
 		every := l.telEvery
 		l.mu.Unlock()
-		if time.Since(last) >= every { // the interval may change at any time (eco mode)
+		if time.Since(last) >= every { // the interval can change at any time (eco)
 			last = time.Now()
 			l.sendTel()
 		}
@@ -347,11 +355,11 @@ func (l *Link) handle(raw []byte) {
 	switch m.T {
 	case "drive":
 		if l.Nav.Running() {
-			l.Nav.Pause("manual input")
+			l.Nav.Pause("manual override")
 		}
 		l.MCU.Drive(m.Lin, m.Ang)
 	case "stop":
-		if !l.Nav.Running() { // a soft stop (joystick released, auto-off) does not cancel a mission
+		if !l.Nav.Running() { // soft stop (releasing the joystick, auto-off) does not cancel the mission
 			l.MCU.Stop()
 		}
 	case "estop":
@@ -361,12 +369,12 @@ func (l *Link) handle(raw []byte) {
 		switch m.Cmd {
 		case "start":
 			if len(m.Wps) == 0 {
-				l.sendJSON(map[string]any{"t": "err", "msg": "the route is empty"})
+				l.sendJSON(map[string]any{"t": "err", "msg": "route is empty"})
 				return
 			}
 			l.Nav.Start(m.Wps, m.Speed, m.Radius)
 		case "pause":
-			l.Nav.Pause("paused by user")
+			l.Nav.Pause("pause")
 			l.MCU.Stop()
 		case "resume":
 			l.Nav.Resume()
@@ -398,7 +406,7 @@ func (l *Link) handle(raw []byte) {
 		if s.Kbps == 0 {
 			s.Kbps = 400
 		}
-		if l.ecoOn() { // power saving: lowest resolution only
+		if l.ecoOn() { // power saving: only the lowest resolution
 			s = ecoCam
 		}
 		l.mu.Lock()
@@ -461,7 +469,21 @@ func (l *Link) handle(raw []byte) {
 			l.mu.Unlock()
 		}
 	case "imucal":
-		l.MCU.ImuCalibrate(byte(m.Type), m.Start)
+		// compass calibration is computed in the agent (not by a command to the MCU)
+		if l.Nav != nil && l.Nav.Compass != nil {
+			if m.Start {
+				l.Nav.Compass.Start()
+				l.sendToast("Compass calibration running - turn the rover around 1-2 full turns, then press End")
+			} else {
+				ok, msg := l.Nav.Compass.End()
+				if ok {
+					l.Nav.ResetOff() // new calibration = new reference, drop the old north offset
+					l.sendToast("Compass calibrated - the next drive will go straight for a moment (aligning to north)")
+				} else {
+					l.sendToast("Compass calibration failed: " + msg)
+				}
+			}
+		}
 	case "sys":
 		switch m.Cmd {
 		case "reboot":
@@ -499,8 +521,8 @@ func (l *Link) readTimeout() time.Duration {
 	return 75 * time.Second
 }
 
-// setEco switches power-saving mode: telemetry once per minute, half speed, cameras limited to
-// 320x180@5 fps, no audio, less frequent pings. The state is persisted in EcoFile.
+// setEco turns the power-saving mode on/off: telemetry 1x/min, half speed,
+// cameras only 320x180@5 fps, no audio, less frequent ping. The state is remembered in EcoFile.
 func (l *Link) setEco(on, announce bool) {
 	l.mu.Lock()
 	l.eco = on
@@ -532,7 +554,7 @@ func (l *Link) setEco(on, announce bool) {
 			}
 		}
 	}
-	if announce { // immediate telemetry so the dashboard sees the change right away
+	if announce { // immediate telemetry so the dashboard sees the change at once
 		l.sendTel()
 	}
 }

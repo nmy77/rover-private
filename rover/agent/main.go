@@ -1,11 +1,11 @@
 package main
 
-// roveragent - replacement for /usr/bin/frodobot.bin on the EarthRover Mini+ (RV1106).
-//  * motors/IMU/battery: STM32 via UCP on /dev/ttyS0
+// roveragent - a replacement for /usr/bin/frodobot.bin on the EarthRover Mini+ (RV1106).
+//  * motors/IMU/battery: STM32 over UCP on /dev/ttyS0
 //  * GPS: LC29H NMEA on /dev/ttyS2
 //  * LTE info: Quectel EG25-G AT on /dev/ttyUSB2 (+ wwan0 byte counters)
-//  * cameras/audio: helper process camstream (Rockchip MPI, H.264/JPEG/Opus) - on demand only
-//  * link: wss:// to your own server (no Agora / AWS IoT / vendor tunnel)
+//  * cameras: helper process camstream (Rockchip MPI, H.264/JPEG) - only on demand
+//  * link: wss:// to your own server (no Agora / AWS IoT / chisel)
 
 import (
 	"bufio"
@@ -18,9 +18,9 @@ import (
 	"time"
 )
 
-const Version = "0.1.0"
+const Version = "1.1.0"
 
-// loadEnvFile loads KEY=VALUE pairs into the environment (optional).
+// loadEnvFile loads KEY=VALUE into the environment (optional).
 func loadEnvFile(p string) {
 	f, err := os.Open(p)
 	if err != nil {
@@ -50,9 +50,9 @@ func env(k, def string) string {
 }
 
 func main() {
-	cfg := flag.String("config", "/userdata/rover/agent.env", "configuration file (KEY=VALUE)")
-	sim := flag.Bool("sim", false, "simulate the hardware (testing on a PC)")
-	simcam := flag.Bool("simcam", false, "internal: simulated camstream using ffmpeg")
+	cfg := flag.String("config", "/userdata/rover/agent.env", "configuration file KEY=VALUE")
+	sim := flag.Bool("sim", false, "hardware simulation (test on a PC)")
+	simcam := flag.Bool("simcam", false, "internal mode: simulated camstream via ffmpeg")
 	flag.Parse()
 	if *simcam {
 		runSimCam()
@@ -73,11 +73,14 @@ func main() {
 	server := env("SERVER_URL", "")
 	token := env("ROVER_TOKEN", "")
 	if server == "" || token == "" {
-		log.Fatal("SERVER_URL or ROVER_TOKEN missing (see agent.env)")
+		log.Fatal("missing SERVER_URL or ROVER_TOKEN (see agent.env)")
 	}
 
 	stop := make(chan struct{})
 	gps := &GPS{}
+	if v, err := strconv.Atoi(env("GPS_FIX_MS", "0")); err == nil {
+		gps.FixRate = v
+	}
 	modem := &Modem{Iface: env("LTE_IFACE", "wwan0")}
 	var mcu *MCU
 
@@ -90,7 +93,7 @@ func main() {
 	} else {
 		p, err := openSerial(env("MCU_PORT", "/dev/ttyS0"), 115200)
 		if err != nil {
-			log.Fatalf("MCU port: %v (is the stock frodobot.bin still running?)", err)
+			log.Fatalf("MCU port: %v (is the original frodobot.bin still running?)", err)
 		}
 		mcu = NewMCU(p)
 		if gp, err := openSerial(env("GPS_PORT", "/dev/ttyS2"), 115200); err == nil {
@@ -111,6 +114,11 @@ func main() {
 	if v, err := strconv.Atoi(env("DRIVE_TIMEOUT_MS", "500")); err == nil {
 		mcu.DriveTimeout = time.Duration(v) * time.Millisecond
 	}
+	compass := &Compass{CalFile: env("NAV_COMPASS_CAL", "/userdata/rover/compass-cal.json")}
+	compass.Load()
+	nav := NewNav(mcu, gps)
+	nav.Compass = compass
+	mcu.OnReport = nav.OnReport
 	go mcu.Run(stop)
 
 	camCmd := strings.Fields(env("CAMSTREAM_CMD", "/userdata/rover/camstream"))
@@ -120,7 +128,9 @@ func main() {
 		camCmd = []string{exe, "-simcam"}
 	}
 	cams := &CameraManager{Cmd: camCmd}
-	nav := NewNav(mcu, gps)
+	if v, err := strconv.Atoi(env("NAV_GYRO_AXIS", "2")); err == nil {
+		nav.GyroAxis = v // 0/1/2 = axis x/y/z, -1 = do not use the gyroscope
+	}
 	if v, err := strconv.Atoi(env("NAV_LINK_TIMEOUT_S", "15")); err == nil {
 		nav.LinkTimeout = time.Duration(v) * time.Second
 	}
@@ -130,6 +140,19 @@ func main() {
 	if v, err := strconv.ParseFloat(env("NAV_TURN", "0.6"), 64); err == nil {
 		nav.TurnMax = clamp(v, 0.2, 1)
 	}
+	if v := env("NAV_TURN_SIGN", ""); v == "1" || v == "-1" {
+		if v == "-1" {
+			nav.TurnSign = -1
+		}
+		nav.TurnManual = true // set manually -> do not learn
+	}
+	nav.CalFile = env("NAV_CAL_FILE", "/userdata/rover/nav-cal.json")
+	if *sim {
+		nav.CalFile = env("NAV_CAL_FILE", "/tmp/rover-nav-cal.json")
+	}
+	nav.dbg = env("NAV_GYRO_DEBUG", "0") == "1"
+	nav.navdbg = env("NAV_DEBUG", "0") == "1"
+	nav.LoadCal()
 	go nav.Run()
 
 	link := &Link{

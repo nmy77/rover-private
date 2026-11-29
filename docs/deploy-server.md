@@ -20,6 +20,10 @@ cp .env.example .env
 | `IDLE_TEL_HZ` | Telemetry rate without viewers (default 0.1 = every 10 s) |
 | `DOMAIN` | Public DNS name used by Caddy for the certificate |
 | `DATA_DIR` | Where tracks/snapshots/usage are stored (`/data` in the container) |
+| `MAPY_API_KEY` | Optional Mapy.com API key – adds aerial/basic/outdoor map layers |
+| `RTK_SOURCE` | Optional correction source: `ntrip://user:pass@host:2101/MOUNT` or `tcp://host:port` ([rtk.md](rtk.md)) |
+| `RTK_DEFAULT` | `on` = corrections on for rovers that have no saved choice yet (default `off`) |
+| `RTK_GGA_SEC` | Interval for sending the rover position to the caster (default 10 s) |
 
 ## Option A – local test (no TLS)
 
