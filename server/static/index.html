@@ -20,6 +20,7 @@
   <div class="pill eco" id="pEco" hidden title="Power-saving mode">🔋 <b>ECO</b></div>
   <div class="pill" id="pPad" hidden title="Gamepad connected">🎮 <b>gamepad</b></div>
   <div class="grow"></div>
+  <button id="cockpit" class="kokpit" title="Cockpit – HUD mode (front camera, rear-view mirror, speedometer, map)">🚗 Cockpit</button>
   <a href="/logout" class="link">Sign out</a>
 </header>
 
@@ -148,6 +149,20 @@
     </details>
   </section>
 </main>
+
+<div id="cockpit-view" hidden>
+  <div class="ckpt-cam" id="ckptFront"><div class="ckpt-off">Front camera – starting…</div></div>
+  <div class="ckpt-mirror" id="ckptMirror"></div>
+  <div class="ckpt-map" id="ckptMap"></div>
+  <div class="ckpt-gauge" id="ckptGauge"></div>
+  <div class="ckpt-bar">
+    <span class="ckpt-clock" id="ckptClock">0:00</span>
+    <div class="grow"></div>
+    <button id="ckptFs" title="Fullscreen">⛶ Fullscreen</button>
+    <button id="ckptClose" title="Close (Esc)">✕ Close</button>
+  </div>
+</div>
+
 <div id="toast"></div>
 
 <script src="/static/vendor/leaflet.js"></script>

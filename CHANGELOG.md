@@ -17,6 +17,15 @@ All notable changes are documented here. The project follows [semantic versionin
 - Gamepad driving in the dashboard (Gamepad API): a controller paired to the computer over Bluetooth
   (e.g. a Google Stadia controller in BT mode) drives the rover with the left stick, with a STOP button
   and a live axis/button readout for mapping. No rover-side change — it reuses the `drive` messages.
+- Gamepad speed levels and lights: D-pad up/down step the max-speed limiter (±10 %) and the A button
+  toggles the headlights; both drive the existing dashboard controls and sync back from telemetry
+  (`max_speed`, `lamp`). The button/axis mapping is configurable in the `Pad` object (see
+  [usage.md](docs/usage.md#remapping-for-a-different-controller)).
+- **Cockpit (HUD)** view (*🚗 Cockpit* button): a full-screen head-up display with the front camera
+  filling the view, the rear camera as a mirrored rear-view mirror, a circular speedometer with an inner
+  **speed-level ring** (⚡ %), battery/signal and a lights indicator, and a circular follow map.
+  Fullscreen and Esc-to-close; it re-parents the existing camera canvases and map, so it adds no extra
+  decoders and leaves the normal dashboard unchanged.
 
 ### Fixed
 - Telemetry grid no longer jumps when a value wraps to two lines (e.g. RTK corrections): each value

@@ -263,8 +263,14 @@ $("#estop").onclick = estop;
 const Pad = {
   idx: null, id: "", dead: 0.12,
   axAng: 2, axLin: 1, invLin: true, invAng: true, // left stick Y (axis 1) = forward/back, right stick X (axis 2) = turning
-  btnStop: 1,  // B / lower-right face button = STOP (verify against the readout)
-  prevStop: false, wasActive: false,
+  btnStop: 1,    // B / lower-right face button = STOP (verify against the readout)
+  btnLight: 0,   // A (blue) = toggle lights
+  btnSpdUp: 12,  // D-pad up (green) = +speed
+  btnSpdDn: 13,  // D-pad down (red) = -speed
+  spdStep: 10,   // change of max speed per press [%]
+  prevStop: false, prevLight: false, prevUp: false, prevDn: false, wasActive: false,
+  // rising edge: true only on the first tick of a press (otherwise it would repeat 10x/s)
+  edge(gp, i, key) { const b = gp.buttons[i]; const now = !!(b && b.pressed); const was = this[key]; this[key] = now; return now && !was; },
   dz(v) { v = v || 0; return Math.abs(v) < this.dead ? 0 : (v - Math.sign(v) * this.dead) / (1 - this.dead); },
   get() { return this.idx != null ? (navigator.getGamepads()[this.idx] || null) : null; },
   read() {
@@ -299,7 +305,11 @@ setInterval(() => {
     const stop = !!(b && b.pressed);
     if (stop && !Pad.prevStop) estop();
     Pad.prevStop = stop;
-    // live readout of axes/buttons - to verify and tune the Stadia mapping
+    // lights (blue/A) and speed levels (green +, red -)
+    if (Pad.edge(p.gp, Pad.btnLight, "prevLight")) toggleLamp();
+    if (Pad.edge(p.gp, Pad.btnSpdUp, "prevUp")) nudgeSpeed(+Pad.spdStep);
+    if (Pad.edge(p.gp, Pad.btnSpdDn, "prevDn")) nudgeSpeed(-Pad.spdStep);
+    // live readout of axes/buttons - to verify and tune the mapping
     const ax = p.gp.axes.map((a, i) => `a${i}:${a.toFixed(2)}`).join(" ");
     const btns = p.gp.buttons.map((bb, i) => bb.pressed ? i : -1).filter((i) => i >= 0).join(",");
     $("#padInfo").textContent = `🎮 ${Pad.id.slice(0, 26)} · ${ax}${btns ? " · btn " + btns : ""}`;
@@ -317,8 +327,27 @@ setInterval(() => {
 }, 100);
 
 $("#spd").oninput = (e) => { $("#spdV").textContent = e.target.value + " %"; };
-$("#spd").onchange = (e) => send({ t: "maxspeed", v: e.target.value / 100 });
-$("#lamp").onchange = (e) => send({ t: "lamp", on: e.target.checked });
+$("#spd").onchange = (e) => { send({ t: "maxspeed", v: e.target.value / 100 }); Cockpit.setLevel(e.target.value / 100); };
+$("#lamp").onchange = (e) => { send({ t: "lamp", on: e.target.checked }); Cockpit.setLamp(e.target.checked); };
+
+// Change max speed by one step (gamepad green/red). Snaps to the slider step and clamps to range.
+function nudgeSpeed(delta) {
+  const el = $("#spd"), lo = +el.min, hi = +el.max;
+  const v = Math.max(lo, Math.min(hi, Math.round((+el.value + delta) / 5) * 5));
+  if (v === +el.value) { toast(delta > 0 ? "Speed at max (" + hi + " %)" : "Speed at min (" + lo + " %)"); return; }
+  el.value = v; $("#spdV").textContent = v + " %";
+  send({ t: "maxspeed", v: v / 100 });
+  toast("Speed " + v + " %");
+  Cockpit.setLevel(v / 100);
+}
+// Toggle lights (gamepad blue/A or from code).
+function toggleLamp() {
+  const el = $("#lamp");
+  el.checked = !el.checked;
+  send({ t: "lamp", on: el.checked });
+  toast(el.checked ? "Lights on 💡" : "Lights off");
+  Cockpit.setLamp(el.checked);
+}
 $("#telHz").onchange = (e) => send({ t: "tel", hz: +e.target.value });
 $$("[data-sys]").forEach((b) => (b.onclick = () => {
   const s = b.dataset.sys;
@@ -374,6 +403,10 @@ function renderTel(t) {
     kv("Viewers", srv.viewers ?? "–"),
   ].join("");
   if (m.lamp !== undefined && document.activeElement !== $("#lamp")) $("#lamp").checked = m.lamp;
+  if (m.max_speed !== undefined && document.activeElement !== $("#spd")) { // sync slider with the value confirmed by the rover
+    const pct = Math.max(10, Math.min(100, Math.round(m.max_speed * 100 / 5) * 5));
+    if (+$("#spd").value !== pct) { $("#spd").value = pct; $("#spdV").textContent = pct + " %"; }
+  }
   for (const c of CAMS) camViews[c].syncFromTel(t.cams && t.cams[c]);
   Audio2.syncFromTel(t.audio);
   Nav.syncFromTel(t.nav);
@@ -381,6 +414,7 @@ function renderTel(t) {
   // while the rover is clearly moving, the arrow = actual GPS course; when standing still, fused/compass
   updateMap(g, g.fix > 0 && g.kmh > 1.5 ? g.course : (nv.hsrc ? nv.head : r.head));
   Rtk.sync(srv.rtk, g);
+  Cockpit.update(t);
 }
 
 function setOnline(on) {
@@ -697,3 +731,111 @@ const Rtk = {
     note.textContent = msg; note.hidden = !msg;
   },
 };
+
+// ------------------------------------------------------------------ Cockpit (HUD)
+// Full-viewport overlay: front camera fills the view, rear camera as a mirrored rear-view mirror,
+// circular speedometer (bottom-right) with an inner speed-level ring, circular map (bottom-left).
+// Reuses the existing camera canvases and map node (moved in, restored on close) - no extra decoders.
+const Cockpit = {
+  open: false, orig: {}, autoCam: [], t0: 0, tick: null, MAX: 4,
+  init() {
+    this.el = $("#cockpit-view");
+    this.buildGauge();
+    $("#cockpit").onclick = () => this.toggle();
+    $("#ckptClose").onclick = () => this.close();
+    $("#ckptFs").onclick = () => this.fullscreen();
+    document.addEventListener("keydown", (e) => { if (e.key === "Escape" && this.open && !document.fullscreenElement) this.close(); });
+  },
+  toggle() { this.open ? this.close() : this.openView(); },
+  buildGauge() {
+    const M = this.MAX;
+    $("#ckptGauge").innerHTML = `<svg viewBox="0 0 200 200">
+      <circle class="g-track" cx="100" cy="100" r="80" transform="rotate(135 100 100)"/>
+      <circle class="g-arc" id="gArc" cx="100" cy="100" r="80" transform="rotate(135 100 100)"/>
+      <circle class="g-lvl-track" cx="100" cy="100" r="66" transform="rotate(135 100 100)"/>
+      <circle class="g-lvl-arc" id="gLvl" cx="100" cy="100" r="66" transform="rotate(135 100 100)"/>
+      <text class="g-tick" x="30" y="178" text-anchor="middle">0</text>
+      <text class="g-tick" x="100" y="26" text-anchor="middle">${M / 2}</text>
+      <text class="g-tick" x="170" y="178" text-anchor="middle">${M}</text>
+      <text class="g-num" id="gNum" x="100" y="98" text-anchor="middle">0.00</text>
+      <text class="g-unit" x="100" y="118" text-anchor="middle">KM/H</text>
+    </svg><div class="g-sub" id="gSub">
+      <span id="ckptBat">🔋 –</span><span id="ckptSig">📶 ·</span>
+      <span id="ckptLvl">⚡ –</span><span id="ckptLamp">💡</span>
+    </div>`;
+  },
+  openView() {
+    this.open = true;
+    this.autoCam = [];
+    for (const c of CAMS) { // enable cameras if off (restored on close)
+      const v = camViews[c];
+      if (!v.toggle.checked) { v.toggle.checked = true; v.apply(); this.autoCam.push(c); }
+    }
+    const mapEl = $("#map");
+    this.orig.front = camViews.front.canvas.parentNode;
+    this.orig.rear = camViews.rear.canvas.parentNode;
+    this.orig.map = mapEl.parentNode;
+    $("#ckptFront").appendChild(camViews.front.canvas);
+    $("#ckptMirror").appendChild(camViews.rear.canvas);
+    $("#ckptMap").appendChild(mapEl);
+    $("#follow").checked = true; // HUD follows the rover
+    this.el.hidden = false;
+    document.body.classList.add("cockpit-open");
+    this.t0 = Date.now(); this.updateClock();
+    this.tick = setInterval(() => this.updateClock(), 1000);
+    setTimeout(() => map.invalidateSize(), 80);
+    this.setLevel(+$("#spd").value / 100); // pre-fill from controls until telemetry arrives
+    this.setLamp($("#lamp").checked);
+    if (lastTel) this.update(lastTel);
+  },
+  restore(node, parent) { if (node && parent) parent.insertBefore(node, parent.firstChild); },
+  close() {
+    if (!this.open) return;
+    this.open = false;
+    clearInterval(this.tick);
+    if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
+    this.restore(camViews.front.canvas, this.orig.front);
+    this.restore(camViews.rear.canvas, this.orig.rear);
+    this.restore($("#map"), this.orig.map);
+    this.el.hidden = true;
+    document.body.classList.remove("cockpit-open");
+    setTimeout(() => map.invalidateSize(), 80);
+    for (const c of this.autoCam) { const v = camViews[c]; v.toggle.checked = false; v.apply(); }
+    this.autoCam = [];
+  },
+  fullscreen() {
+    if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
+    else if (this.el.requestFullscreen) this.el.requestFullscreen().catch(() => {});
+  },
+  updateClock() {
+    const s = Math.max(0, Math.floor((Date.now() - this.t0) / 1000));
+    $("#ckptClock").textContent = `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
+  },
+  update(t) {
+    if (!this.open) return;
+    const m = t.mcu || {}, g = t.gps || {}, r = m.rep || {}, l = t.lte || {};
+    const kmh = g.fix > 0 ? Math.max(0, g.kmh || 0) : 0;
+    const f = Math.min(1, kmh / this.MAX);
+    const arc = $("#gArc"); if (arc) arc.style.strokeDasharray = (f * 376.99).toFixed(1) + " 502.65";
+    const num = $("#gNum"); if (num) num.textContent = kmh.toFixed(2);
+    const bat = $("#ckptBat"); if (bat) bat.textContent = "🔋 " + (r.bat != null ? r.bat + "%" : "–");
+    const bars = l.mode ? ("▂▄▆█".slice(0, l.lvl || 0) || "·") : "·";
+    const sig = $("#ckptSig"); if (sig) sig.textContent = "📶 " + bars;
+    this.setLevel(m.max_speed);   // speed level (limiter) confirmed by the rover
+    this.setLamp(m.lamp);         // actual lights state from telemetry
+  },
+  // Speed level: the inner ring mirrors the speedometer shape and fills according to max speed.
+  setLevel(ms) {
+    if (ms == null) return;
+    this.level = ms;
+    const fl = Math.max(0, Math.min(1, ms));
+    const a = $("#gLvl"); if (a) a.style.strokeDasharray = (fl * 311.0).toFixed(1) + " 414.69";
+    const n = $("#ckptLvl"); if (n) n.textContent = "⚡ " + Math.round(ms * 100) + "%";
+  },
+  setLamp(on) {
+    if (on == null) return;
+    this.lamp = !!on;
+    const el = $("#ckptLamp"); if (el) el.classList.toggle("on", this.lamp);
+  },
+};
+Cockpit.init();

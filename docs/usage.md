@@ -25,10 +25,75 @@ the selector at the top left.
 
 ## Driving
 
-* Joystick (mouse/touch) or **W A S D** / arrow keys. **Space** = emergency stop.
+* Joystick (mouse/touch), **W A S D** / arrow keys, or a **game controller** (see *Gamepad* below).
+  **Space** = emergency stop.
 * *Max. speed* limits the speed for manual driving.
 * The rover stops automatically if no command arrives for 0.5 s (e.g. when the link drops or the browser
   tab loses focus).
+
+## Gamepad (controller)
+
+A Bluetooth or USB game controller paired with the **computer** (not the rover) is read by the browser
+through the Gamepad API and sends the same `drive` commands as the on-screen joystick. When a controller is
+connected, a 🎮 pill appears in the header and a live readout line below the driving controls shows the axis
+values and the index of every pressed button.
+
+Default mapping (tested with a Google Stadia controller in Bluetooth mode):
+
+| Control | Action |
+|---|---|
+| Left stick Y (axis 1) | Forward / backward |
+| Right stick X (axis 2) | Turning |
+| D-pad up (button 12) | Speed level **+** (raise *Max. speed* by 10 %) |
+| D-pad down (button 13) | Speed level **−** |
+| A (button 0) | Toggle lights |
+| B (button 1) | Emergency stop |
+
+Priority while driving is gamepad > on-screen joystick > keyboard. Releasing the stick stops the rover (the
+same 0.5 s watchdog). The speed level and the lights also move the *Max. speed* slider and the *Light*
+checkbox on the normal dashboard, and are mirrored by the inner ring in the Cockpit speedometer.
+
+### Remapping for a different controller
+
+Button and axis **indices depend on the controller and the browser**, so another model may report different
+numbers. Finding them is easy: connect the controller, open the dashboard, and watch the gamepad readout line
+(`🎮 … · a0:0.00 a1:0.00 … · btn N`). Move each stick and press each button to read its axis / index.
+
+Then edit the `Pad` object near the top of `server/static/app.js`:
+
+```js
+const Pad = {
+  axLin: 1, axAng: 2,          // stick axes: forward-back / turning
+  invLin: true, invAng: true,  // flip a direction if the stick drives the wrong way
+  btnStop: 1,                  // emergency stop
+  btnLight: 0,                 // toggle lights
+  btnSpdUp: 12,                // speed level +
+  btnSpdDn: 13,                // speed level -
+  spdStep: 10,                 // % change of max speed per press
+  dead: 0.12,                  // stick dead zone (0..1)
+  // ...
+};
+```
+
+Set each `btn*` to the index shown in the readout for that button and each `ax*` to the axis that moves. If a
+stick drives the wrong way, flip the matching `inv*` flag. Reload the dashboard (**Ctrl+Shift+R**) to apply —
+these are static files, so no rebuild is needed.
+
+## Cockpit (HUD)
+
+The **🚗 Cockpit** button (top right) opens a full-screen head-up display:
+
+* the **front camera** fills the view,
+* the **rear camera** appears as a horizontally mirrored rear-view mirror at the top centre,
+* a circular **speedometer** (bottom right) shows the current speed; its inner amber ring and the **⚡ %**
+  chip show the **speed level** (the *Max. speed* limiter), with battery, signal and a 💡 icon (lit when the
+  headlights are on) below,
+* a circular **map** (bottom left) that follows the rover.
+
+**⛶ Fullscreen** uses the browser full-screen mode; **✕ Close** or **Esc** returns to the normal dashboard.
+The cockpit reuses the existing camera and map views (moved in and restored on close), so it adds no extra
+video decoders and leaves the normal dashboard unchanged. Cameras are switched on when the cockpit opens and
+returned to their previous state on close.
 
 ## Light, telemetry
 

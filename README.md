@@ -24,7 +24,8 @@ Nothing is written to the rover's read-only root filesystem. Private mode uses b
 | **Data saving** | Cameras and audio switch off automatically when nobody is watching; sparse telemetry without viewers; live data counters (today / this month). |
 | **Map** | OpenStreetMap or Mapy.com (aerial imagery up to zoom 19, basic, outdoor) with the rover position, heading and an accuracy circle; stored GPS track (with a button to delete it). |
 | **Positioning** | GPS module detection, accuracy estimate, optional **RTK corrections** (NTRIP caster or your own base station) relayed by the server for centimetre accuracy on RTK-capable modules. |
-| **Driving** | Virtual joystick, W A S D / arrow keys, speed limit, emergency stop (space). 10 Hz command stream with a 500 ms watchdog in the MCU. |
+| **Driving** | Virtual joystick, W A S D / arrow keys, or a **game controller** (configurable mapping), speed limit, emergency stop (space). 10 Hz command stream with a 500 ms watchdog in the MCU. |
+| **Cockpit (HUD)** | Full-screen head-up view: front camera, rear-view mirror, circular speedometer with a speed-level ring, and a follow map. |
 | **Audio** | Listen to the rover microphone, rover speaker on/off with volume, push-to-talk (hold button or `T`, or toggle). Opus 16 kHz, echo cancellation on the rover. |
 | **Waypoints** | Click points on the map; the rover follows the lines between them and stops at the last one. Fused gyro/GPS/compass heading, GPS latency compensation, pass detection. Pause/resume/abort, adjustable speed and arrival radius; pauses automatically on manual input or link loss. |
 | **Power saving** | One switch: telemetry once per minute, half speed, lowest camera resolution only, audio disabled, fewer LTE wake-ups. Persists across agent restarts. |
