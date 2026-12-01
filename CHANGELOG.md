@@ -4,6 +4,8 @@ All notable changes are documented here. The project follows [semantic versionin
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-12-01
+
 ### Added
 - Agent-side magnetometer (compass) calibration (`compass.go`): collects `mag[3]` during a turn,
   derives the hard-iron offset and soft-iron scale, picks the two horizontal axes and resolves the
