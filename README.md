@@ -103,6 +103,7 @@ dist/           (not in git) release binaries for the rover
 | [deploy-server.md](docs/deploy-server.md) | Local, VPS/Azure, Synology NAS, LTE considerations |
 | [usage.md](docs/usage.md) | Dashboard, audio, waypoints, power saving, data usage |
 | [rtk.md](docs/rtk.md) | Precise positioning: RTK corrections, base station, navigation accuracy, maps |
+| [rtk-base-build.md](docs/rtk-base-build.md) | Build your own RTK base station (LC29H BS + Raspberry Pi): hardware, setup, config |
 | [building.md](docs/building.md) | Building roveragent and camstream from source |
 | [troubleshooting.md](docs/troubleshooting.md) | Common problems and fixes |
 | [privacy-notes.md](docs/privacy-notes.md) | What the stock firmware connects to and what private mode disables |

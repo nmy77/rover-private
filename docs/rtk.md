@@ -39,15 +39,14 @@ casters require.
 
 ### Option 1 – your own base station (recommended)
 
-A second LC29H in base mode, e.g. **LC29H(BS)**, with a multi-band antenna on a roof with clear sky,
-produces corrections that exactly match the rover's L1/L5 signals. Accuracy degrades with distance
-(≈ 1 cm + 1 mm per km); within a few km of home you get a reliable RTK fix.
+A second LC29H in base mode, e.g. **LC29H(BS)**, with a multi-band antenna under open sky produces
+corrections that exactly match the rover's L1/L5 signals. Accuracy degrades with distance
+(≈ 1 cm + 1 mm per km); within a few km of home you get a reliable RTK fix, and it costs nothing to run.
 
-* Connect the base to a Raspberry Pi or the NAS over USB-serial.
-* Survey the base position (the module's survey-in mode, or enter known coordinates).
-* Publish the RTCM stream on TCP, for example with RTKLIB:
-  `str2str -in serial://ttyUSB0:115200 -out tcpsvr://:5000`
-* `RTK_SOURCE=tcp://<pi-or-nas-ip>:5000`
+The short version: a Raspberry Pi reads the base over UART and publishes the RTCM3 stream on TCP with
+RTKLIB `str2str`, then `RTK_SOURCE=tcp://<pi-ip>:5000`. A full step-by-step build — hardware, Raspberry Pi
+setup, `str2str` service, survey-in and verification — is in
+**[rtk-base-build.md](rtk-base-build.md)**.
 
 Optionally share your base on RTK2go so others can use it too.
 

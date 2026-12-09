@@ -4,6 +4,13 @@ All notable changes are documented here. The project follows [semantic versionin
 
 ## [Unreleased]
 
+### Added
+- Docs: [rtk-base-build.md](docs/rtk-base-build.md) — a full step-by-step guide to building your own RTK
+  base station (Waveshare LC29H BS HAT + Raspberry Pi): hardware list, antenna placement, Raspberry Pi
+  OS/UART setup, RTCM verification, RTKLIB `str2str` as a systemd service, survey-in, pointing the server
+  at it (`RTK_SOURCE=tcp://…`) and verifying the fix. The "own base station" option in `rtk.md` now links
+  to it.
+
 ## [1.2.0] - 2026-12-01
 
 ### Added
